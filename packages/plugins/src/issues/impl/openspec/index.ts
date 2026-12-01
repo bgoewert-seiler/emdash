@@ -174,9 +174,14 @@ export function toIssueData(id: string, proposal: string | null, tasks: string |
   };
 }
 
-/** OpenSpec proposals usually open with `## Why`, so only an H1 counts as a title. */
+/**
+ * OpenSpec proposals usually open with `## Why`, so only an H1 counts as a title. Agents often
+ * write a bare `# Proposal`, which names no change, so that falls back to the folder name.
+ */
 function firstHeading(markdown: string): string | undefined {
-  return /^#\s+(.+?)\s*$/m.exec(markdown)?.[1];
+  const heading = /^#\s+(.+?)\s*$/m.exec(markdown)?.[1];
+  const title = heading?.replace(/^(?:change\s+)?proposal(?:\s*[:—–-]\s*|$)/i, '').trim();
+  return title || undefined;
 }
 
 function humanize(id: string): string {

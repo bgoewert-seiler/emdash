@@ -62,6 +62,24 @@ describe('openspec issues plugin', () => {
     });
   });
 
+  it.each([
+    ['Proposal', 'Add exchange calendar'],
+    ['proposal', 'Add exchange calendar'],
+    ['Change Proposal', 'Add exchange calendar'],
+    ['Proposal: Sync shared calendars', 'Sync shared calendars'],
+    ['Proposal — Sync shared calendars', 'Sync shared calendars'],
+    ['Proposal review workflow', 'Proposal review workflow'],
+  ])('titles a proposal headed "%s" as "%s"', async (heading, title) => {
+    const result = await issues.listIssues(host, {
+      limit: 50,
+      projectFiles: projectFiles(
+        { 'openspec/changes/add-exchange-calendar/proposal.md': proposal(heading) },
+        ['add-exchange-calendar']
+      ),
+    });
+    expect(result.success && result.data.map((issue) => issue.title)).toEqual([title]);
+  });
+
   it('returns no changes when the folder is missing', async () => {
     const result = await issues.listIssues(host, {
       limit: 50,
