@@ -37,6 +37,11 @@ export async function executeDeleteWorktree(
     repository: execution.repositoryPath,
   });
 
+  // FIXME: on Windows `worktree remove --force` can empty the worktree but fail to delete the
+  // directory itself ("Permission denied") while a just-killed session process still holds it as
+  // its cwd. The retry then fails this check, because the empty leftover is no longer a Git
+  // worktree, and the workspace stays listed with no linked tasks. Treat an empty leftover
+  // directory as already removed, and retry the transient failure once the session has exited.
   const safe = await validateWorktreePath({
     repoPath: execution.repositoryPath,
     targetPath: execution.worktreePath,
