@@ -187,6 +187,7 @@ async function buildAutomationDeploymentOnce(
     },
     agent,
     workspace,
+    ...(conversation.stopSessionWhenFinished && { stopSessionWhenFinished: true }),
   });
 }
 

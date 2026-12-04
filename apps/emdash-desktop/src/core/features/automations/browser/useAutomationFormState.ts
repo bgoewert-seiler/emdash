@@ -25,6 +25,7 @@ import { agentSupportsAcp, agentSupportsInitialPromptDelivery } from '@core/prim
 import type { Automation, ConversationConfig } from '@core/primitives/automations/api';
 import type { StoredAutomationTaskConfig, TriggerConfig } from '@core/primitives/automations/api';
 import { getLocalTimeZone } from '@core/primitives/automations/api';
+import { agentReportsFinish } from './agent-reports-finish';
 import type { BuiltinAutomationTemplate } from './automation-template';
 
 const DEFAULT_CRON = toCron(DEFAULT_CRON_STATE);
@@ -96,6 +97,9 @@ export function useAutomationFormState(
     seedTrigger?.expr ?? initialTemplate?.defaultTrigger.expr ?? DEFAULT_CRON
   );
   const [cronTz] = useState<string>(seedTrigger?.tz ?? getLocalTimeZone());
+  const [stopSessionWhenFinished, setStopSessionWhenFinished] = useState(
+    seedConversationConfig?.stopSessionWhenFinished ?? false
+  );
 
   const effectiveProjectId =
     projectId && asAvailableProject(getProjectStore(projectId))
@@ -168,6 +172,7 @@ export function useAutomationFormState(
   const setUseChatUi = initialConversation.setUseChatUi;
   const selectedAgent = provider ? agents?.find((agent) => agent.id === provider) : null;
   const selectedCapabilities = selectedAgent?.capabilities;
+  const selectedAgentReportsFinish = agentReportsFinish(selectedCapabilities?.hooks, useChatUi);
   const providerSupportsAutomationPrompt =
     !provider ||
     !agents ||
@@ -247,6 +252,7 @@ export function useAutomationFormState(
           ? { model }
           : {}),
       ...(seedConversationConfig?.title && { title: seedConversationConfig.title }),
+      ...(stopSessionWhenFinished && { stopSessionWhenFinished: true }),
     };
   }
 
@@ -265,6 +271,9 @@ export function useAutomationFormState(
     cronExpr,
     setCronExpr,
     cronTz,
+    stopSessionWhenFinished,
+    setStopSessionWhenFinished,
+    selectedAgentReportsFinish,
     initialConversation,
     workspaceConfig,
     isUnborn,

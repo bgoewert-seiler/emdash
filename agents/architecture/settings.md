@@ -164,6 +164,15 @@ Automation interface choices stay independent, and each new automation starts wi
 false. TUI approval never inherits or writes interactive preferences. ACP options and TUI approval
 travel in the deployment and conversation snapshot, including headless execution.
 
+"Stop the agent when it finishes" (`conversationConfig.stopSessionWhenFinished`, off when absent)
+travels as `stopSessionWhenFinished` on the deployment and each run's config snapshot, so a change
+affects later runs only. The automations runtime watches each such run's session through the
+`tuiSessionControl` / `acpSessionControl` requirements and stops it once: TUI on a `completed`
+agent state (only agents with a `stop` hook report it), ACP when the turn settles with no pending
+permission, queued prompt, background agent, error or cancel. The stop uses `kill` / `terminate`,
+so the task, worktree and transcript stay and the conversation is manually resumable; the run stays
+`done` with `sessionStoppedAt` set, which keeps it from being watched again after a restart.
+
 ACP permissions use the provider access mode; Emdash never auto-approves ACP requests.
 `conversations.create` sets the initial config; `conversations.patchConfig` is its sole mutation API.
 Provider-option changes patch only their own fields through the host's

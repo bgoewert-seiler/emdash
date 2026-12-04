@@ -97,6 +97,8 @@ export const automationDeploymentSchema = z.object({
   schedule: automationScheduleSchema,
   agent: automationAgentConfigSchema,
   workspace: automationWorkspaceConfigSchema,
+  /** Stop the run's agent session once the agent finishes its turn. Absent means off. */
+  stopSessionWhenFinished: z.boolean().optional(),
 });
 
 export const automationRunConfigSnapshotSchema = automationDeploymentSchema.pick({
@@ -104,6 +106,7 @@ export const automationRunConfigSnapshotSchema = automationDeploymentSchema.pick
   schedule: true,
   agent: true,
   workspace: true,
+  stopSessionWhenFinished: true,
 });
 
 export type AutomationId = z.infer<typeof automationIdSchema>;

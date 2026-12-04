@@ -24,6 +24,7 @@ export function useAutomationSettingsAutoSave(automation: Automation, editable =
     buildTaskConfig,
     name,
     workspaceConfig,
+    stopSessionWhenFinished,
     initialConversation: { autoApprove, useChatUi, options },
   } = formState;
   const availability = useAutomationTargetAvailability(effectiveProjectId);
@@ -75,6 +76,7 @@ export function useAutomationSettingsAutoSave(automation: Automation, editable =
     autoApprove,
     useChatUi,
     options,
+    stopSessionWhenFinished,
   ]);
   const previousSelection = useRef(selectionKey);
   useEffect(() => {

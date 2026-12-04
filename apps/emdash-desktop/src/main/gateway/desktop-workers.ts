@@ -511,6 +511,8 @@ function startDesktopWorkersWithHost(
               creationAdmission: createAutomationCreationAdmissionController(getAppDb),
               acpSessions: acp,
               tuiSessions: tuiAgents.client,
+              acpSessionControl: acp,
+              tuiSessionControl: tuiAgents.client,
               conversationIndex: conversationsClient,
             },
             dbFile: paths.dbFile,

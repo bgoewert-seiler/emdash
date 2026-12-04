@@ -329,6 +329,8 @@ export async function createWorkspaceServerRuntimeHost(
         }),
         acpSessions: acp,
         tuiSessions: tuiAgents,
+        acpSessionControl: acp,
+        tuiSessionControl: tuiAgents,
         conversationIndex: conversations,
       },
       dbFile: paths.automationsDatabase,

@@ -137,6 +137,21 @@ describe('buildAutomationDeployment', () => {
       },
     });
   });
+  it('carries stop-when-finished onto the deployment', async () => {
+    const automation = automationFixture();
+    automation.conversationConfig!.stopSessionWhenFinished = true;
+    const result = await buildAutomationDeployment(dependencies, automation);
+    expect(result.success && result.data.stopSessionWhenFinished).toBe(true);
+  });
+  it.each([
+    ['unset', undefined],
+    ['off', false],
+  ])('leaves stop-when-finished off when the setting is %s', async (_label, value) => {
+    const automation = automationFixture();
+    automation.conversationConfig!.stopSessionWhenFinished = value;
+    const result = await buildAutomationDeployment(dependencies, automation);
+    expect(result.success && (result.data.stopSessionWhenFinished ?? false)).toBe(false);
+  });
   it('builds remote deployments with the project runtime host', async () => {
     const remote = hostRef('remote', 'ssh-1');
     mocks.getProjectById.mockResolvedValue({

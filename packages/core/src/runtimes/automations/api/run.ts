@@ -52,6 +52,8 @@ export const automationRunSchema = z.object({
   conversationId: nonBlankStringSchema.nullable(),
   sessionId: nonBlankStringSchema.nullable(),
   error: automationRunErrorSchema.nullable(),
+  /** When the runtime stopped the run's session because the agent finished. */
+  sessionStoppedAt: nullableTimestampSchema.optional(),
 });
 
 export type AutomationRunId = z.infer<typeof automationRunIdSchema>;

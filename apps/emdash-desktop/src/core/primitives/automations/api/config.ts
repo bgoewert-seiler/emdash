@@ -24,6 +24,8 @@ export const conversationConfigSchema = z.object({
   options: z.record(z.string(), z.union([z.string(), z.boolean()])).optional(),
   /** Conversation transport: 'pty' for terminal or 'acp' for structured chat UI. */
   type: z.enum(['pty', 'acp']).optional(),
+  /** Stop the run's agent session once the agent finishes its turn. Absent means off. */
+  stopSessionWhenFinished: z.boolean().optional(),
 });
 
 export type ConversationConfig = z.infer<typeof conversationConfigSchema>;

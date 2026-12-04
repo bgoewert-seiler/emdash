@@ -7,6 +7,7 @@ import { TaskConfigPanel } from '@core/features/tasks/contributions/browser/task
 import { TaskStateProvider } from '@core/features/tasks/contributions/browser/task-config/task-state-context';
 import { WorkspaceSettingsSection } from '@core/features/tasks/contributions/browser/task-config/workspace-settings-section';
 import type { AutomationFormState } from '../useAutomationFormState';
+import { StopWhenFinishedField } from './StopWhenFinishedField';
 
 interface AutomationSettingsFieldsProps {
   state: AutomationFormState;
@@ -35,6 +36,9 @@ export function AutomationSettingsFields({
     isUnborn,
     hasRepository,
     setProjectId,
+    stopSessionWhenFinished,
+    setStopSessionWhenFinished,
+    selectedAgentReportsFinish,
   } = state;
 
   return (
@@ -91,6 +95,11 @@ export function AutomationSettingsFields({
             />
           </TaskConfigProvider>
         </TaskStateProvider>
+        <StopWhenFinishedField
+          checked={stopSessionWhenFinished}
+          onCheckedChange={setStopSessionWhenFinished}
+          agentReportsFinish={selectedAgentReportsFinish}
+        />
       </Field.Group>
 
       {error && <p className="text-destructive text-xs">{error}</p>}

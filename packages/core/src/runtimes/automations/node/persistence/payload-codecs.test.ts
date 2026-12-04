@@ -84,6 +84,24 @@ describe('stored automation payloads', () => {
     });
     expect(parseDeploymentPayload(serialized)).toEqual(value);
   });
+  it('reads stop-when-finished as off in payloads written before the setting existed', () => {
+    const stored = JSON.stringify({ ...deployment(), version: '1' });
+    expect(parseDeploymentPayload(stored).stopSessionWhenFinished).toBeUndefined();
+    const storedRun = JSON.stringify({ ...run(), version: '1' });
+    const parsedRun = parseRunPayload(storedRun);
+    expect(parsedRun.configSnapshot.stopSessionWhenFinished).toBeUndefined();
+    expect(parsedRun.sessionStoppedAt ?? null).toBeNull();
+  });
+  it('round-trips the stop-when-finished setting and the stop marker', () => {
+    const value = { ...deployment(), stopSessionWhenFinished: true };
+    expect(parseDeploymentPayload(serializeDeploymentPayload(value))).toEqual(value);
+    const stoppedRun: AutomationRun = {
+      ...run(),
+      configSnapshot: { ...run().configSnapshot, stopSessionWhenFinished: true },
+      sessionStoppedAt: Date.UTC(2026, 0, 2, 1),
+    };
+    expect(parseRunPayload(serializeRunPayload(stoppedRun))).toEqual(stoppedRun);
+  });
   it('rejects version-less and future-version payloads', () => {
     expect(() => parseRunPayload(JSON.stringify(run()))).toThrow(/Missing 'version'/);
     expect(() => parseRunPayload(JSON.stringify({ ...run(), version: '2' }))).toThrow(

@@ -204,7 +204,7 @@ export type AgentCapabilities = {
   prompt: { kind: string };
   sessions: { kind: string };
   autoApprove: { kind: string };
-  hooks: { kind: string; scope?: string };
+  hooks: { kind: string; scope?: string; supportedEvents?: string[] };
   mcp: { kind: string };
   plugins: { kind: string };
   trust: { kind: string };

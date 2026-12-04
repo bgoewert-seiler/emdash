@@ -8,6 +8,7 @@ import { AutomationDeploymentStore } from './persistence/deployment-store';
 import type { AutomationsDb } from './persistence/store';
 import { automationsStore } from './persistence/store';
 import type { AutomationSessionPort } from './ports/session-start';
+import type { AutomationSessionWatchPort, WatchedSession } from './ports/session-watch';
 import type { AutomationWorkspacePort } from './ports/workspace-provisioning';
 import { AutomationsRuntime } from './runtime';
 const MINUTE = 60000;
@@ -271,5 +272,84 @@ describe('AutomationsRuntime', () => {
     expect(overview.data.counts.scheduled).toBe(1);
     expect(overview.data.latestRun?.automationId).toBe('auto-1');
     expect(overview.data.nextScheduledRun?.status).toBe('scheduled');
+  });
+});
+describe('AutomationsRuntime stop-when-finished', () => {
+  let handle: TempStoreHandle<AutomationsDb>;
+  let clock: ManualClock;
+  let runtime: AutomationsRuntime;
+  let watched: WatchedSession[];
+  const watchPort = (): AutomationSessionWatchPort => ({
+    watch: (session) => watched.push(session),
+    unwatch: vi.fn(),
+  });
+  const create = () =>
+    new AutomationsRuntime({
+      handle,
+      workspacePort: fakeWorkspacePort(),
+      sessionPort: fakeSessionPort(),
+      sessionWatchPort: watchPort(),
+      clock,
+      tickIntervalMs: MINUTE,
+    });
+  const runToDone = async (overrides: Partial<AutomationDeployment> = {}) => {
+    await runtime.deploy(deployment(overrides));
+    const started = await runtime.startRun({ automationId: 'auto-1' });
+    if (!started.success) throw new Error('startRun failed');
+    const runId = started.data.run.id;
+    await vi.waitFor(() => {
+      const read = runtime.getRun({ automationId: 'auto-1', runId });
+      expect(read.success && read.data.run?.status).toBe('done');
+    });
+    return runId;
+  };
+  const readRun = (runId: string) => {
+    const read = runtime.getRun({ automationId: 'auto-1', runId });
+    if (!read.success || !read.data.run) throw new Error('run missing');
+    return read.data.run;
+  };
+  beforeEach(async () => {
+    handle = await automationsStore.openTemp();
+    clock = new ManualClock(START);
+    watched = [];
+    runtime = create();
+    runtime.start();
+  });
+  afterEach(async () => {
+    await runtime.dispose();
+    handle.close();
+  });
+  it('does not watch runs of an automation with the setting off', async () => {
+    await runToDone();
+    expect(watched).toHaveLength(0);
+  });
+  it('watches a finished-starting run with the setting on and records the stop once', async () => {
+    const runId = await runToDone({ stopSessionWhenFinished: true });
+    expect(watched).toHaveLength(1);
+    const run = readRun(runId);
+    expect(watched[0]).toMatchObject({ conversationId: run.conversationId, transport: 'acp' });
+
+    watched[0].onStopped();
+    const stopped = readRun(runId);
+    expect(stopped.status).toBe('done');
+    expect(stopped.sessionStoppedAt).toBe(clock.now());
+    expect(watched).toHaveLength(1);
+  });
+  it('watches again after a restart until the stop is recorded', async () => {
+    const runId = await runToDone({ stopSessionWhenFinished: true });
+    await runtime.dispose();
+    watched = [];
+    runtime = create();
+    runtime.start();
+    expect(watched.map((session) => session.conversationId)).toEqual([
+      readRun(runId).conversationId,
+    ]);
+
+    watched[0].onStopped();
+    await runtime.dispose();
+    watched = [];
+    runtime = create();
+    runtime.start();
+    expect(watched).toHaveLength(0);
   });
 });

@@ -76,6 +76,18 @@ export class AutomationRunTransitions {
     });
   }
 
+  /** Records that the runtime stopped the run's finished session; the run stays `done`. */
+  markSessionStopped(runId: AutomationRunId, stoppedAt: number): AutomationRun | null {
+    const transition: RunTransition = {
+      from: ['done'],
+      to: 'done',
+    };
+    return this.transition(runId, transition, {
+      status: transition.to,
+      sessionStoppedAt: stoppedAt,
+    });
+  }
+
   markFailed(
     runId: AutomationRunId,
     error: AutomationRunError,

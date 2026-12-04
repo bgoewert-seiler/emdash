@@ -52,7 +52,7 @@ Add `AutomationSessionWatchPort` alongside `session-start.ts`. The runtime gives
 The finish rule is a pure function per transport, tested on its own:
 
 - TUI: `status === 'completed'`.
-- ACP: not generating, `pendingPermissionCount === 0`, `lastTurnErrored` false, and `lastStopReason` set and not `cancelled`. This matches the desktop's `settledAction` mapping, so the UI's "completed" badge and the stop agree.
+- ACP: lifecycle `ready`, not suspended, not generating, `lastTurnErrored` false, `lastStopReason` set and not `cancelled`, and no pending permission, queued prompt or background agent. The first part matches the desktop's `settledAction` mapping, so the UI's "completed" badge and the stop agree; the queued-prompt and background-agent checks keep a multi-prompt run from being cut off between turns.
 
 `awaiting-input`, `error` and `idle` never stop a session. `idle` is the TUI runtime's state before the first hook fires, so treating it as finished would stop a session that has not started work.
 

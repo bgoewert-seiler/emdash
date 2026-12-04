@@ -47,6 +47,16 @@ describe('automation deployment schemas', () => {
     expect(snapshot).not.toHaveProperty('revision');
     expect(snapshot.workspace).toEqual(deployment.workspace);
   });
+  it('carries stop-when-finished into the run snapshot, absent meaning off', () => {
+    const off = automationRunConfigSnapshotSchema.parse(
+      automationDeploymentSchema.parse(deployment)
+    );
+    expect(off.stopSessionWhenFinished).toBeUndefined();
+    const on = automationRunConfigSnapshotSchema.parse(
+      automationDeploymentSchema.parse({ ...deployment, stopSessionWhenFinished: true })
+    );
+    expect(on.stopSessionWhenFinished).toBe(true);
+  });
   it('accepts structurally valid schedules without evaluating cron semantics', () => {
     expect(
       automationDeploymentSchema.safeParse({

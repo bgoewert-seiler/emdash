@@ -3,12 +3,18 @@ import { z } from 'zod';
 // oxlint-disable-next-line emdash/core-module-boundaries -- runs await the registry's plain createWorktree verb (operation-log retirement §5); the contract has no services-level home yet
 import { workspaceRegistryContract } from '#runtimes/workspace-registry/api';
 import { conversationIndexContract } from '#services/conversation-index/api';
-import { acpSessionStartContract, tuiSessionStartContract } from '#services/session-start/api';
+import {
+  acpSessionControlContract,
+  acpSessionStartContract,
+  tuiSessionControlContract,
+  tuiSessionStartContract,
+} from '#services/session-start/api';
 import { automationsContract } from '../api';
 import { workspaceCreationAdmissionContract } from '../api/creation-admission';
 import { createAutomationsController } from './api/controller';
 import { automationsStore } from './persistence/store';
 import { createSessionPortFromDependencies } from './ports/session-start';
+import { createSessionWatchPortFromDependencies } from './ports/session-watch';
 import { createWorkspacePortFromDependency } from './ports/workspace-provisioning';
 import { AutomationsRuntime } from './runtime';
 
@@ -29,6 +35,9 @@ export function createAutomationsComponent() {
       creationAdmission: requireContract(workspaceCreationAdmissionContract),
       acpSessions: requireContract(acpSessionStartContract),
       tuiSessions: requireContract(tuiSessionStartContract),
+      // Watch-and-stop only: runs with stop-when-finished end their agent's session.
+      acpSessionControl: requireContract(acpSessionControlContract),
+      tuiSessionControl: requireContract(tuiSessionControlContract),
       conversationIndex: requireContract(conversationIndexContract),
     },
     configSchema: automationsComponentConfigSchema,
@@ -47,6 +56,12 @@ export function createAutomationsComponent() {
           acp: dependencies.acpSessions,
           tui: dependencies.tuiSessions,
           conversationIndex: dependencies.conversationIndex,
+        }),
+        sessionWatchPort: createSessionWatchPortFromDependencies({
+          tui: dependencies.tuiSessionControl,
+          acp: dependencies.acpSessionControl,
+          scope,
+          logger,
         }),
         logger,
         tickIntervalMs: config.tickIntervalMs,

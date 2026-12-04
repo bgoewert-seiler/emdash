@@ -34,6 +34,7 @@ import { AutomationDeploymentStore } from './persistence/deployment-store';
 import { AutomationRunStore } from './persistence/run-store';
 import type { AutomationsDb } from './persistence/store';
 import type { AutomationSessionPort } from './ports/session-start';
+import type { AutomationSessionWatchPort } from './ports/session-watch';
 import type { AutomationWorkspacePort } from './ports/workspace-provisioning';
 import { createAutomationRunExecutor } from './runs/executor';
 import { AutomationRunTransitions, type OnRunChanged } from './runs/transitions';
@@ -44,6 +45,8 @@ export type AutomationsRuntimeOptions = {
   handle: StoreHandle<AutomationsDb>;
   workspacePort: AutomationWorkspacePort;
   sessionPort: AutomationSessionPort;
+  /** Stops finished sessions for runs whose automation asks for it. Absent: sessions are left running. */
+  sessionWatchPort?: AutomationSessionWatchPort;
   clock?: Clock;
   logger?: Logger;
   tickIntervalMs?: number;
@@ -56,12 +59,14 @@ export class AutomationsRuntime {
   private readonly transitions: AutomationRunTransitions;
   private readonly scheduler: AutomationScheduler;
   private readonly clock: Clock;
+  private readonly sessionWatchPort: AutomationSessionWatchPort | undefined;
   private readonly activeAutomationIds = new Set<AutomationId>();
   private allRunEventsActive = false;
   readonly runEventsHost: EventStreamHost<typeof automationsContract.runEvents>;
 
   constructor(options: AutomationsRuntimeOptions) {
     this.clock = options.clock ?? systemClock;
+    this.sessionWatchPort = options.sessionWatchPort;
     const logger = options.logger ?? noopLogger;
 
     this.deploymentStore = new AutomationDeploymentStore(options.handle);
@@ -80,6 +85,7 @@ export class AutomationsRuntime {
 
     const onRunChanged: OnRunChanged = (run) => {
       this.emitRunEvent(run);
+      this.watchSessionIfRequested(run);
     };
 
     this.transitions = new AutomationRunTransitions({
@@ -107,6 +113,10 @@ export class AutomationsRuntime {
   }
 
   start(): void {
+    // Runs whose agent finished while the runtime was down are stopped on the first observation.
+    for (const run of this.runStore.listRunsInStatuses(['done'])) {
+      this.watchSessionIfRequested(run);
+    }
     this.scheduler.start();
   }
 
@@ -228,6 +238,19 @@ export class AutomationsRuntime {
       counts,
       latestRun: this.runStore.getLatestRun(input.automationId),
       nextScheduledRun: this.runStore.getNextScheduledRun(input.automationId),
+    });
+  }
+
+  private watchSessionIfRequested(run: AutomationRun): void {
+    if (!this.sessionWatchPort) return;
+    if (run.status !== 'done' || !run.configSnapshot.stopSessionWhenFinished) return;
+    if (!run.conversationId || run.sessionStoppedAt != null) return;
+    this.sessionWatchPort.watch({
+      conversationId: run.conversationId,
+      transport: run.configSnapshot.agent.type,
+      onStopped: () => {
+        this.transitions.markSessionStopped(run.id, this.clock.now());
+      },
     });
   }
 
