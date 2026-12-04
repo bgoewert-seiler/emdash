@@ -182,6 +182,73 @@ describe('workspace registry deleteWorktree', () => {
     ).toEqual({ success: true, data: undefined });
   });
 
+  it('an empty leftover from an earlier failed removal counts as removed', async () => {
+    const repoPath = await makeRepo(root, 'repo');
+    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    const worktree = await createWorktree('ws-repo', 'leftover');
+    git(repoPath, 'worktree', 'remove', '--force', worktree.path);
+    await fs.mkdir(worktree.path);
+
+    expect(
+      await wire.client.deleteWorktree({ workspaceId: 'wt-leftover', deleteBranch: true })
+    ).toEqual({ success: true, data: undefined });
+    await expect(fs.stat(worktree.path)).rejects.toThrow();
+    expect(git(repoPath, 'branch', '--list')).not.toContain('branch-leftover');
+    expect((await listRecords())['wt-leftover']).toBeUndefined();
+  });
+
+  it('a non-empty directory that is no longer a worktree is still refused and kept', async () => {
+    const repoPath = await makeRepo(root, 'repo');
+    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    const worktree = await createWorktree('ws-repo', 'foreign');
+    git(repoPath, 'worktree', 'remove', '--force', worktree.path);
+    await fs.mkdir(worktree.path);
+    await fs.writeFile(path.join(worktree.path, 'keep.txt'), 'not ours');
+
+    expect(
+      await wire.client.deleteWorktree({ workspaceId: 'wt-foreign', deleteBranch: false })
+    ).toMatchObject({ success: false, error: { type: 'remove-failed', class: 'terminal' } });
+    await expect(fs.readFile(path.join(worktree.path, 'keep.txt'), 'utf8')).resolves.toBe(
+      'not ours'
+    );
+  });
+
+  // A read-only parent reproduces the Windows failure on POSIX: git empties the worktree, then
+  // cannot delete the directory itself. Root ignores directory permissions, and Windows ignores
+  // the POSIX mode, so neither can reproduce it this way.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'a worktree git emptied but could not delete is removed once the directory is released',
+    async () => {
+      const repoPath = await makeRepo(root, 'repo');
+      await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+      const pool = path.join(root, 'pool');
+      await fs.mkdir(pool);
+      const created = await wire.client.createWorktree({
+        workspaceId: 'wt-held',
+        repositoryId: 'ws-repo',
+        branch: 'branch-held',
+        baseRef: 'main',
+        path: path.join(pool, 'held'),
+        preservePatterns: [],
+      });
+      if (!created.success) throw new Error('createWorktree failed');
+
+      await fs.chmod(pool, 0o555);
+      const release = setTimeout(() => void fs.chmod(pool, 0o755), 150);
+      try {
+        expect(
+          await wire.client.deleteWorktree({ workspaceId: 'wt-held', deleteBranch: true })
+        ).toEqual({ success: true, data: undefined });
+      } finally {
+        clearTimeout(release);
+        await fs.chmod(pool, 0o755);
+      }
+      await expect(fs.stat(created.data.path)).rejects.toThrow();
+      expect(git(repoPath, 'worktree', 'list')).not.toContain('held');
+      expect(git(repoPath, 'branch', '--list')).not.toContain('branch-held');
+    }
+  );
+
   it('dirty and unpushed worktrees delete without refusal', async () => {
     const repoPath = await makeRepo(root, 'repo');
     await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });

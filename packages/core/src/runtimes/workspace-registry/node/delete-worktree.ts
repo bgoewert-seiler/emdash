@@ -37,18 +37,20 @@ export async function executeDeleteWorktree(
     repository: execution.repositoryPath,
   });
 
-  // FIXME: on Windows `worktree remove --force` can empty the worktree but fail to delete the
-  // directory itself ("Permission denied") while a just-killed session process still holds it as
-  // its cwd. The retry then fails this check, because the empty leftover is no longer a Git
-  // worktree, and the workspace stays listed with no linked tasks. Treat an empty leftover
-  // directory as already removed, and retry the transient failure once the session has exited.
-  const safe = await validateWorktreePath({
-    repoPath: execution.repositoryPath,
-    targetPath: execution.worktreePath,
-    mutation: 'remove',
-  });
-  if (!safe.success) {
-    return { status: 'failed', class: 'terminal', message: safe.error.message };
+  // A failed earlier removal can leave the directory empty and no longer a Git worktree, so path
+  // safety would refuse it forever. An empty directory holds nothing to protect: count it removed.
+  const leftover = await isEmptyDirectory(execution.worktreePath);
+  if (leftover) {
+    await removeEmptyLeftover(execution.worktreePath);
+  } else {
+    const safe = await validateWorktreePath({
+      repoPath: execution.repositoryPath,
+      targetPath: execution.worktreePath,
+      mutation: 'remove',
+    });
+    if (!safe.success) {
+      return { status: 'failed', class: 'terminal', message: safe.error.message };
+    }
   }
 
   const branch = execution.deleteBranch
@@ -60,15 +62,20 @@ export async function executeDeleteWorktree(
   const removal = await execution.git.locks.withWriter(
     execution.worktreePath,
     async (): Promise<DeleteWorktreeExecutionResult | null> => {
-      if (await pathExists(execution.worktreePath)) {
+      if (!leftover && (await pathExists(execution.worktreePath))) {
         try {
           await exec.exec(['worktree', 'remove', '--force', execution.worktreePath]);
         } catch (error) {
-          return {
-            status: 'failed',
-            class: 'transient',
-            message: error instanceof Error ? error.message : String(error),
-          };
+          // Windows refuses to delete a directory that a just-killed session still holds as its
+          // cwd, after git has already emptied it. Wait for that process to exit.
+          const emptied = await isEmptyDirectory(execution.worktreePath);
+          if (!emptied || !(await removeEmptyLeftover(execution.worktreePath))) {
+            return {
+              status: 'failed',
+              class: 'transient',
+              message: error instanceof Error ? error.message : String(error),
+            };
+          }
         }
       }
       // Clears leftover admin data for worktrees whose directory vanished out-of-band.
@@ -106,6 +113,34 @@ async function currentBranch(
     return result.stdout.trim() || null;
   } catch {
     return null;
+  }
+}
+
+/** Delays between attempts to delete an empty leftover, while a killed process lets go of it. */
+const LEFTOVER_RETRY_DELAYS_MS = [100, 200, 400, 800];
+
+/** `rmdir` only removes an empty directory, so a file that appears meanwhile is never lost. */
+async function removeEmptyLeftover(target: string): Promise<boolean> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rmdir(target);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      const delay = LEFTOVER_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined) return false;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+/** A real directory, not a symlink to one, with no entries. */
+async function isEmptyDirectory(target: string): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(target);
+    return stat.isDirectory() && (await fs.readdir(target)).length === 0;
+  } catch {
+    return false;
   }
 }
 
