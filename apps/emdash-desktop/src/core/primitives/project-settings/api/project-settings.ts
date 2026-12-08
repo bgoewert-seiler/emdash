@@ -1,6 +1,7 @@
 import type { EmdashConfig } from '@emdash/core/primitives/emdash-config/api';
 import type { Result } from '@emdash/shared';
 import z from 'zod';
+import { normalizeBranchPrefix } from '@core/primitives/tasks/api';
 import { storedTodoOverridesSchema } from './todo-settings';
 
 export const defaultBranchSettingSchema = z.union([
@@ -73,6 +74,12 @@ export const storedBaseProjectSettingsSchema = z.object({
   /** TODOs source overrides; invalid fields drop on read instead of failing the row. */
   todos: storedTodoOverridesSchema.optional().catch(undefined),
   agentGitCredentials: agentGitCredentialsSettingSchema.optional(),
+  /**
+   * Overrides the app-wide branch prefix; an empty string means no prefix.
+   * Normalized on read too, like the app-wide prefix, so a value stored before
+   * write normalization or edited by hand is a valid ref segment.
+   */
+  branchPrefix: z.string().transform(normalizeBranchPrefix).optional(),
   tmux: z.boolean().optional(),
   /** Lazy-migration marker; not a user setting. */
   tmuxDefaultMigrated: z.literal(true).optional(),

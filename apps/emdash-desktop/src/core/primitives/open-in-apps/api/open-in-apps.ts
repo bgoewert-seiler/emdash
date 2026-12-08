@@ -213,7 +213,8 @@ const _OPEN_IN_APPS = {
     platforms: {
       darwin: { openCommands: ['open -a Terminal {{path}}'] },
       win32: {
-        openCommands: ['wt -d {{path}}', 'start cmd /K "cd /d {{path_raw}}"'],
+        // The fallback opens in the folder through its working directory.
+        openCommands: ['wt -d {{path}}', 'start cmd /K'],
       },
       linux: {
         // Under WSL, a new Windows Terminal tab in this distro; WSLg images usually ship no

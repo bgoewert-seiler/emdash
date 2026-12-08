@@ -69,10 +69,13 @@ describe('useIssues', () => {
     vi.useFakeTimers();
     mocks.appTodos.value = undefined;
     mocks.listAccounts.mockResolvedValue({
-      github: [
-        { accountId: 'a', isDefault: true },
-        { accountId: 'b', isDefault: false },
-      ],
+      accounts: {
+        github: [
+          { accountId: 'a', isDefault: true },
+          { accountId: 'b', isDefault: false },
+        ],
+      },
+      errors: {},
     });
     mocks.getProjectSettingsStore.mockReturnValue({
       durableDomains: {

@@ -118,8 +118,11 @@ export class AcpRuntime {
     return this.manager.reorderQueue(conversationId, ids);
   }
 
-  cancelTurn(conversationId: string): Promise<Result<void, AcpCancelTurnError>> {
-    return this.manager.cancel(conversationId);
+  cancelTurn(
+    conversationId: string,
+    expectedTurnId?: string | null
+  ): Promise<Result<void, AcpCancelTurnError>> {
+    return this.manager.cancel(conversationId, expectedTurnId);
   }
 
   resolvePermission(
@@ -137,9 +140,10 @@ export class AcpRuntime {
   async loadHistory(
     conversationId: string,
     before?: number,
-    limit?: number
+    limit?: number,
+    subagentSessionId?: string
   ): Promise<Result<HistoryPage, AcpLoadHistoryError>> {
-    return ok(this.manager.getHistory(conversationId, before, limit));
+    return ok(this.manager.getHistory(conversationId, before, limit, subagentSessionId));
   }
 
   exportParsedTranscript(conversationId: string): Result<string, AcpExportTranscriptError> {
@@ -176,6 +180,10 @@ export class AcpRuntime {
 
   sessionsLiveHost() {
     return this.manager.sessionsHost;
+  }
+
+  subagentLiveHost() {
+    return this.manager.subagentHost;
   }
 
   terminalOutputLog(terminalId: string): LiveLogSource | null {

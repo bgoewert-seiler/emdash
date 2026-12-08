@@ -65,7 +65,7 @@ export type ProjectEnvironmentDomainSnapshot = {
 export type ProjectGitIdentityDomainSnapshot = {
   stored: Pick<
     StoredProjectGitSettings,
-    'defaultBranch' | 'baseRemote' | 'pushRemote' | 'agentGitCredentials'
+    'defaultBranch' | 'baseRemote' | 'pushRemote' | 'agentGitCredentials' | 'branchPrefix'
   >;
 };
 
@@ -127,6 +127,7 @@ export type ProjectGitIdentityStoredPatch = {
   baseRemote?: string | null;
   pushRemote?: string | null;
   agentGitCredentials?: AgentGitCredentialsSetting | null;
+  branchPrefix?: string | null;
 };
 
 /** Values set one provider's choice; null clears it; absent keys are untouched. */
@@ -186,7 +187,10 @@ export type ProjectSettingsPage = {
   host: HostObservation<ProjectHostSettingsSnapshot>;
 };
 
-export type ProjectSettingsError = UpdateProjectSettingsError | ProjectAttachmentError;
+export type ProjectSettingsError =
+  | UpdateProjectSettingsError
+  | ProjectAttachmentError
+  | { type: 'workspace-not-found'; workspaceId: string };
 
 export type MigrateProjectConfigResult = {
   page: ProjectSettingsPage;
