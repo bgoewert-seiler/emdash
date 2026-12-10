@@ -2,6 +2,7 @@ import { Radio } from '@base-ui/react/radio';
 import { RadioGroup } from '@base-ui/react/radio-group';
 import {
   acceptsProviderValue,
+  providerChoiceItems,
   providerChoices,
   type ProviderConfigOption,
   type ProviderOptionValues,
@@ -16,7 +17,7 @@ import {
   ToggleGroup,
   Tooltip,
 } from '@emdash/ui/react/primitives';
-import { Check, ChevronDown, Search, ShieldCheck, Workflow, Zap } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Search, ShieldCheck, Workflow, Zap } from 'lucide-react';
 import {
   useId,
   useMemo,
@@ -66,17 +67,9 @@ function effortName(choice: Choice) {
     : choice.name;
 }
 
-function ChoiceLabel({ choice, name = choice.name }: { choice: Choice; name?: string }) {
-  return (
-    <span className="flex min-w-0 flex-col text-left">
-      <span className="truncate">{name}</span>
-      {choice.description && (
-        <span className="text-xs whitespace-normal text-foreground-muted">
-          {choice.description}
-        </span>
-      )}
-    </span>
-  );
+function choiceDescription(choice: Choice) {
+  const description = choice.description ?? undefined;
+  return { title: description, 'aria-description': description };
 }
 
 function renderChoices(
@@ -84,7 +77,7 @@ function renderChoices(
   renderChoice: (choice: Choice) => ReactNode,
   renderGroup: (id: string, name: string, children: ReactNode) => ReactNode
 ) {
-  return option.options.map((item) =>
+  return providerChoiceItems(option).map((item) =>
     'group' in item
       ? renderGroup(item.group, item.name, item.options.map(renderChoice))
       : renderChoice(item)
@@ -117,12 +110,13 @@ function ModelChoices({
   const listId = useId();
   const [query, setQuery] = useState('');
   const choices = useMemo(() => providerChoices(option), [option]);
+  const items = useMemo(() => providerChoiceItems(option), [option]);
   const groups = useMemo(() => {
-    if (!option.options.some((item) => 'group' in item)) return null;
+    if (!items.some((item) => 'group' in item)) return null;
     // Base UI expects either a flat list or a list of groups. Keep each run
     // of top-level choices in place without inventing a visible heading.
     const result: { key: string; name?: string; items: Choice[] }[] = [];
-    for (const item of option.options) {
+    for (const item of items) {
       if ('group' in item) {
         result.push({ key: `group:${item.group}`, name: item.name, items: item.options });
       } else {
@@ -132,7 +126,7 @@ function ModelChoices({
       }
     }
     return result;
-  }, [option.options]);
+  }, [items]);
   const renderItem = (choice: Choice) => (
     <Combobox.Item
       key={choice.value}
@@ -140,9 +134,9 @@ function ModelChoices({
       disabled={!onChange}
       showCheck={false}
       aria-label={choice.name}
-      aria-description={choice.description ?? undefined}
+      {...choiceDescription(choice)}
     >
-      <ChoiceLabel choice={choice} />
+      <span className="truncate">{choice.name}</span>
       {choice.value === selected?.value && (
         <span className="pointer-events-none absolute right-2 flex">
           <SelectionCheck />
@@ -236,11 +230,11 @@ function EffortChoices({
             value={choice.value}
             nativeButton
             render={<Button variant="ghost" size="sm" className="w-full justify-between px-2" />}
-            aria-label={effortName(choice)}
-            aria-description={choice.description ?? undefined}
-            style={choice.description ? { height: 'auto' } : undefined}
+            {...choiceDescription(choice)}
           >
-            <ChoiceLabel choice={choice} name={effortName(choice)} />
+            <span className="min-w-0 flex-1 truncate text-left text-foreground">
+              {effortName(choice)}
+            </span>
             {choice.value === value && <SelectionCheck />}
           </Radio.Root>
         ),
@@ -308,14 +302,8 @@ function SpeedChoices({
         option,
         (choice) => (
           <OptionHint key={choice.value} option={option} disabled={!onChange}>
-            <ToggleGroup.Item
-              value={choice.value}
-              size="xs"
-              aria-label={choice.name}
-              aria-description={choice.description ?? undefined}
-              style={choice.description ? { height: 'auto' } : undefined}
-            >
-              <ChoiceLabel choice={choice} />
+            <ToggleGroup.Item value={choice.value} size="xs" {...choiceDescription(choice)}>
+              {choice.name}
             </ToggleGroup.Item>
           </OptionHint>
         ),
@@ -399,6 +387,7 @@ function OptionSelect({
 }) {
   const choices = providerChoices(option);
   const selected = choices.find((choice) => choice.value === value);
+  const Chevron = access ? ChevronDown : ChevronRight;
   return (
     <Select.Root
       value={selected?.value ?? null}
@@ -436,7 +425,7 @@ function OptionSelect({
             </Select.Value>
           </span>
         )}
-        <ChevronDown
+        <Chevron
           aria-hidden="true"
           className="size-3 shrink-0 text-foreground-muted"
           size={12}
@@ -445,8 +434,11 @@ function OptionSelect({
         />
       </Select.Trigger>
       <Select.Content
-        side={access ? 'top' : 'bottom'}
+        side={access ? 'top' : 'right'}
         align={access ? 'end' : 'start'}
+        collisionAvoidance={
+          access ? undefined : { side: 'flip', align: 'shift', fallbackAxisSide: 'end' }
+        }
         width="content"
       >
         {renderChoices(
@@ -455,12 +447,15 @@ function OptionSelect({
             <Select.Item
               key={choice.value}
               value={choice.value}
-              aria-label={choice.name}
-              aria-description={choice.description ?? undefined}
+              aria-label={access ? choice.name : undefined}
+              {...choiceDescription(choice)}
             >
-              {choice.description ? (
-                <span className="max-w-64 min-w-0">
-                  <ChoiceLabel choice={choice} />
+              {access && choice.description ? (
+                <span className="flex max-w-64 min-w-0 flex-col items-start">
+                  <span>{choice.name}</span>
+                  <span className="text-xs whitespace-normal text-foreground-muted">
+                    {choice.description}
+                  </span>
                 </span>
               ) : (
                 choice.name
