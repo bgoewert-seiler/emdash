@@ -177,6 +177,104 @@ describe('jira issues plugin', () => {
     expect(mockSearchForIssues).toHaveBeenCalledTimes(1);
   });
 
+  describe('a bare issue number', () => {
+    function routeSearches(routes: {
+      projects: string[];
+      keys: Record<string, ReturnType<typeof jiraIssue>>;
+      text?: ReturnType<typeof jiraIssue>[];
+    }) {
+      mockSearchForIssues.mockImplementation(async ({ jql }: { jql: string }) => {
+        const key = /key = "([^"]+)"/.exec(jql)?.[1];
+        if (key) {
+          const issue = routes.keys[key];
+          if (!issue) throw jiraError(400, `An issue with key '${key}' does not exist.`);
+          return { issues: [issue] };
+        }
+        if (jql.includes('text ~')) return { issues: routes.text ?? [] };
+        return { issues: routes.projects.map((project) => jiraIssue(`${project}-1`)) };
+      });
+    }
+
+    it('finds the issue with that number in a project the scope covers', async () => {
+      routeSearches({ projects: ['WEB'], keys: { 'WEB-123': jiraIssue('WEB-123') } });
+
+      const result = await issues.searchIssues(makeHost(), { searchTerm: '123', limit: 5 });
+
+      expect(result).toEqual({
+        success: true,
+        data: [expect.objectContaining({ identifier: 'WEB-123' })],
+      });
+    });
+
+    it('lists the numbered issue ahead of issues that only mention the number', async () => {
+      routeSearches({
+        projects: ['WEB'],
+        keys: { 'WEB-123': jiraIssue('WEB-123') },
+        text: [jiraIssue('WEB-500', 'Order 123 failed'), jiraIssue('WEB-123')],
+      });
+
+      const result = await issues.searchIssues(makeHost(), { searchTerm: '123', limit: 5 });
+
+      expect(result).toEqual({
+        success: true,
+        data: [
+          expect.objectContaining({ identifier: 'WEB-123' }),
+          expect.objectContaining({ identifier: 'WEB-500' }),
+        ],
+      });
+    });
+
+    it('returns the matching issue from each project that has one', async () => {
+      routeSearches({
+        projects: ['WEB', 'IT', 'OPS'],
+        keys: { 'WEB-42': jiraIssue('WEB-42'), 'OPS-42': jiraIssue('OPS-42') },
+      });
+
+      const result = await issues.searchIssues(makeHost(), { searchTerm: '042', limit: 5 });
+
+      expect(result).toEqual({
+        success: true,
+        data: [
+          expect.objectContaining({ identifier: 'WEB-42' }),
+          expect.objectContaining({ identifier: 'OPS-42' }),
+        ],
+      });
+    });
+
+    it('still finds text matches when no project has an issue with that number', async () => {
+      routeSearches({ projects: ['WEB'], keys: {}, text: [jiraIssue('WEB-7', 'Port 99999')] });
+
+      const result = await issues.searchIssues(makeHost(), { searchTerm: '99999', limit: 5 });
+
+      expect(result).toEqual({
+        success: true,
+        data: [expect.objectContaining({ identifier: 'WEB-7' })],
+      });
+    });
+
+    it('looks for the number only in projects inside the account filter', async () => {
+      routeSearches({ projects: ['WEB'], keys: { 'WEB-123': jiraIssue('WEB-123') } });
+
+      const host = makeHost();
+      host.credentials = { ...host.credentials, jqlFilter: 'project = WEB' };
+
+      await issues.searchIssues(host, { searchTerm: '123', limit: 5 });
+
+      const jqls = mockSearchForIssues.mock.calls.map(
+        ([params]) => (params as { jql: string }).jql
+      );
+      expect(jqls.every((jql) => jql.startsWith('(project = WEB) AND '))).toBe(true);
+    });
+
+    it('reports an auth failure instead of an empty result', async () => {
+      mockSearchForIssues.mockRejectedValue(jiraError(401, 'unauthorized'));
+
+      const result = await issues.searchIssues(makeHost(), { searchTerm: '123', limit: 5 });
+
+      expect(result).toMatchObject({ success: false, error: { type: 'auth_failed' } });
+    });
+  });
+
   it('searches plain text terms with escaped JQL text matching', async () => {
     mockSearchForIssues.mockResolvedValueOnce({
       issues: [],

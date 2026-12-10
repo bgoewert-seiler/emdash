@@ -18,6 +18,9 @@ import { toIssueData } from './mapper';
 
 const SEARCH_FIELDS = ['summary', 'description', 'updated', 'project', 'status', 'assignee'];
 const JIRA_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
+const ISSUE_NUMBER_PATTERN = /^\d+$/;
+// Each project a bare issue number might belong to costs one request.
+const MAX_ISSUE_NUMBER_PROJECTS = 10;
 const EPIC_LINK_CLAUSE = /"Epic Link"\s*=\s*([A-Za-z][A-Za-z0-9_]*-\d+)/g;
 const RECENT_CLAUSE = 'updated >= -90d';
 // Resolved work is not something to start a task from; this holds even under a user's own filter.
@@ -84,6 +87,14 @@ export async function searchIssues(
         issues = await search(textClause);
       }
       issues = exactKeyFirst(issues, term);
+    } else if (ISSUE_NUMBER_PATTERN.test(term)) {
+      const number = term.replace(/^0+(?=\d)/, '');
+      const projects = await scopeProjectKeys(client, parsedCredentials.data, scope);
+      const [byKey, byText] = await Promise.all([
+        Promise.all(projects.map((project) => searchExistingKey(search, `${project}-${number}`))),
+        search(textClause),
+      ]);
+      issues = uniqueByKey([...byKey.flat(), ...byText]).slice(0, limit);
     } else {
       issues = await search(textClause);
     }
@@ -93,6 +104,39 @@ export async function searchIssues(
     host.log.warn('Jira searchIssues failed', { error });
     return err(toIntegrationError(error, 'Jira', 'Unable to search Jira issues.'));
   }
+}
+
+/** Jira rejects `key = X` with a 400 when X does not exist, so a missing key is no match. */
+async function searchExistingKey(
+  search: (termClause: string) => Promise<JiraIssue[]>,
+  key: string
+): Promise<JiraIssue[]> {
+  try {
+    return await search(`key = "${key}"`);
+  } catch (error) {
+    if (getHttpStatus(error) !== 400) throw error;
+    return [];
+  }
+}
+
+/** Projects with open issues in scope, most recently active first, so `123` can become `WEB-123`. */
+async function scopeProjectKeys(
+  client: JiraClient,
+  credentials: JiraCredentials,
+  scope: string[]
+): Promise<string[]> {
+  const issues = await searchJql(client, credentials, listJql(scope), 100, ['project']);
+  const keys = new Set<string>();
+  for (const issue of issues) {
+    const key = issue.fields?.project?.key;
+    if (key) keys.add(key);
+  }
+  return [...keys].slice(0, MAX_ISSUE_NUMBER_PROJECTS);
+}
+
+function uniqueByKey(issues: JiraIssue[]): JiraIssue[] {
+  const seen = new Set<string>();
+  return issues.filter((issue) => !seen.has(issue.key) && !!seen.add(issue.key));
 }
 
 /** Issues that only mention the key may be updated more recently than the issue itself. */
