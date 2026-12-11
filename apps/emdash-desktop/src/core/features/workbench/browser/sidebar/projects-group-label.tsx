@@ -1,5 +1,5 @@
 import { Button, DropdownMenu, MicroLabel, Tooltip } from '@emdash/ui/react/primitives';
-import { FolderPlus, ListFilter } from 'lucide-react';
+import { FolderPlus, ListFilter, Search } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { getSidebarStore } from '@core/features/workbench/contributions/browser/app-stores';
 import { useOpenModal } from '@core/manifests/browser/modal-api';
@@ -12,6 +12,28 @@ export const ProjectsGroupLabel = observer(function ProjectsGroupLabel() {
     <div className="flex h-[40px] items-center justify-between pr-2.5 pl-5">
       <MicroLabel className="font-medium text-foreground-tertiary-passive">Projects</MicroLabel>
       <div className="flex items-center gap-1">
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                icon
+                onClick={() => {
+                  const store = getSidebarStore();
+                  if (store.filterOpen) store.closeFilter();
+                  else store.openFilter();
+                }}
+                aria-label="Filter projects and tasks"
+                aria-pressed={getSidebarStore().filterOpen}
+              >
+                <Search />
+              </Button>
+            }
+          />
+          <Tooltip.Content>Filter projects and tasks</Tooltip.Content>
+        </Tooltip.Root>
         <DropdownMenu.Root>
           <Tooltip.Root>
             <DropdownMenu.Trigger

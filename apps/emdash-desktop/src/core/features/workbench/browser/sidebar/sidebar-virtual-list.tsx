@@ -41,6 +41,8 @@ const ROW_HEIGHT = 32;
 
 export const SidebarVirtualList = observer(function SidebarVirtualList() {
   const rows = getSidebarStore().sidebarRows;
+  // Reorder math maps filtered row positions onto the full order, which would misplace items.
+  const dragDisabled = getSidebarStore().isFiltering;
   const { currentView } = useWorkspaceSlots();
   const taskParams = useViewParams(taskViewDef) ?? {
     projectId: undefined,
@@ -204,8 +206,15 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
       onDragEnd={handleDragEnd}
       onDragCancel={clearDragPointerY}
     >
-      <SortableContext items={allDndIds} strategy={verticalListSortingStrategy}>
+      <SortableContext
+        items={allDndIds}
+        strategy={verticalListSortingStrategy}
+        disabled={dragDisabled}
+      >
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-3">
+          {dragDisabled && rows.length === 0 && (
+            <p className="px-2 py-1 text-sm text-foreground-muted">No matching projects or tasks</p>
+          )}
           <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
             {virtualizer.getVirtualItems().map((vItem) => {
               const row = rows[vItem.index];
