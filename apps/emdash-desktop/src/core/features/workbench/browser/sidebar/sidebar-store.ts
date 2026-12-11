@@ -50,6 +50,9 @@ export class SidebarStore {
   private _handle: MementoHandle<WorkbenchSidebarState> | undefined;
   private _fallbackState: WorkbenchSidebarState = workbenchSidebarMemento.default;
   private readonly _revealedProjectIds = observable.set<string>();
+  /** Session-only: a filter that outlived a restart would hide projects with no visible cause. */
+  filterOpen = false;
+  filterQuery = '';
 
   constructor(private readonly projectManager: ProjectManagerStore) {
     // `_handle` must stay observable: computeds reading `state` before the
@@ -103,7 +106,29 @@ export class SidebarStore {
     });
   }
 
+  get normalizedFilterQuery(): string {
+    return this.filterQuery.trim().toLocaleLowerCase();
+  }
+
+  get isFiltering(): boolean {
+    return this.normalizedFilterQuery !== '';
+  }
+
+  openFilter(): void {
+    this.filterOpen = true;
+  }
+
+  closeFilter(): void {
+    this.filterOpen = false;
+    this.filterQuery = '';
+  }
+
+  setFilterQuery(query: string): void {
+    this.filterQuery = query;
+  }
+
   get sidebarRows(): SidebarRow[] {
+    if (this.isFiltering) return this.filteredSidebarRows(this.normalizedFilterQuery);
     const rows: SidebarRow[] = [];
     for (const project of this.orderedProjects) {
       const projectId = project.id;
@@ -122,6 +147,36 @@ export class SidebarStore {
           rows.push({ kind: 'task', projectId, taskId: task.data.id });
         }
       }
+    }
+    return rows;
+  }
+
+  /**
+   * A project whose name matches keeps its normal expand state; otherwise it shows only
+   * its matching tasks, expanded, so a task match is never hidden behind a collapsed row.
+   */
+  private filteredSidebarRows(query: string): SidebarRow[] {
+    const rows: SidebarRow[] = [];
+    for (const project of this.orderedProjects) {
+      const projectId = project.id;
+      const projectMatches = (project.name ?? project.data?.name ?? '')
+        .toLocaleLowerCase()
+        .includes(query);
+      const taskIds = this.visibleTaskIdsForProject(projectId);
+      if (projectMatches) {
+        rows.push({ kind: 'project', projectId });
+        if (this.expandedProjectIds.has(projectId)) {
+          for (const taskId of taskIds) rows.push({ kind: 'task', projectId, taskId });
+        }
+        continue;
+      }
+      const tasks = asAvailableProject(project)?.get(taskManagerStoreToken).tasks;
+      const matching = taskIds.filter((taskId) =>
+        (tasks?.get(taskId)?.data.name ?? '').toLocaleLowerCase().includes(query)
+      );
+      if (matching.length === 0) continue;
+      rows.push({ kind: 'project', projectId });
+      for (const taskId of matching) rows.push({ kind: 'task', projectId, taskId });
     }
     return rows;
   }

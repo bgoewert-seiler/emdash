@@ -246,3 +246,83 @@ describe('SidebarStore project ordering', () => {
     expect(store.sidebarRows).toEqual([{ kind: 'project', projectId: 'project-1' }]);
   });
 });
+
+describe('SidebarStore filter', () => {
+  function namedStore() {
+    const manager = projectManagerWithTasks([
+      { id: 'alpha', createdAt: '2026-01-02T00:00:00.000Z', taskIds: ['a1', 'a2'] },
+      { id: 'beta', createdAt: '2026-01-01T00:00:00.000Z', taskIds: ['b1', 'b2'] },
+    ]);
+    const names: Record<string, string> = {
+      a1: 'Fix login',
+      a2: 'Add docs',
+      b1: 'Refactor billing',
+      b2: 'Fix checkout',
+    };
+    for (const project of manager.projects.values()) {
+      (project as { name: string }).name = project.id === 'alpha' ? 'Alpha Web' : 'Beta API';
+      const context = project.context?.kind === 'available' ? project.context.context : undefined;
+      for (const [id, t] of context!.get(taskManagerStoreToken).tasks) {
+        (t.data as { name: string }).name = names[id]!;
+      }
+    }
+    const store = new SidebarStore(manager);
+    store.setProjectOrder(['alpha', 'beta']);
+    store.setTaskOrder('alpha', ['a1', 'a2']);
+    store.setTaskOrder('beta', ['b1', 'b2']);
+    return store;
+  }
+
+  it('shows only projects with matching tasks, expanded to those tasks', () => {
+    const store = namedStore();
+    store.setFilterQuery('  FIX ');
+
+    expect(store.sidebarRows).toEqual([
+      { kind: 'project', projectId: 'alpha' },
+      { kind: 'task', projectId: 'alpha', taskId: 'a1' },
+      { kind: 'project', projectId: 'beta' },
+      { kind: 'task', projectId: 'beta', taskId: 'b2' },
+    ]);
+  });
+
+  it('keeps a name-matched project in its own expand state with all its tasks', () => {
+    const store = namedStore();
+    store.setFilterQuery('beta');
+    expect(store.sidebarRows).toEqual([{ kind: 'project', projectId: 'beta' }]);
+
+    store.toggleProjectExpanded('beta');
+    expect(store.sidebarRows).toEqual([
+      { kind: 'project', projectId: 'beta' },
+      { kind: 'task', projectId: 'beta', taskId: 'b1' },
+      { kind: 'task', projectId: 'beta', taskId: 'b2' },
+    ]);
+  });
+
+  it('returns no rows when nothing matches', () => {
+    const store = namedStore();
+    store.setFilterQuery('zzz');
+    expect(store.isFiltering).toBe(true);
+    expect(store.sidebarRows).toEqual([]);
+  });
+
+  it('restores the full list when the filter is closed', () => {
+    const store = namedStore();
+    store.openFilter();
+    store.setFilterQuery('fix');
+    store.closeFilter();
+
+    expect(store.filterOpen).toBe(false);
+    expect(store.isFiltering).toBe(false);
+    expect(store.sidebarRows).toEqual([
+      { kind: 'project', projectId: 'alpha' },
+      { kind: 'project', projectId: 'beta' },
+    ]);
+  });
+
+  it('ignores a whitespace-only query', () => {
+    const store = namedStore();
+    store.setFilterQuery('   ');
+    expect(store.isFiltering).toBe(false);
+    expect(store.sidebarRows).toHaveLength(2);
+  });
+});
