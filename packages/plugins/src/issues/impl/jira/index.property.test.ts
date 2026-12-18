@@ -3,7 +3,8 @@
  *
  * Law: for every search term (quotes, backslashes, JQL keywords, unicode, any single line), the
  * JQL sent to Jira is the fixed search template whose string literals each decode back to
- * exactly the trimmed term: the term can never end its literal early or add JQL of its own.
+ * exactly the trimmed term, or the term plus the prefix `*`: the term can never end its literal
+ * early or add JQL of its own.
  *
  * Guards:
  * - 2c862813c7 fix(jira): migrate issue search to enhanced jql (#2313): backslashes were not
@@ -88,7 +89,8 @@ describe('Jira issue search', () => {
         const jql = search.mock.calls[0]![0].jql;
         const read = readJql(jql);
         expect(read).not.toBeNull();
-        expect(read!.literals.every((literal) => literal === raw.trim())).toBe(true);
+        const t = raw.trim();
+        expect(read!.literals.every((literal) => literal === t || literal === `${t}*`)).toBe(true);
         expect([
           'text ~ "" ORDER BY updated DESC',
           '(key = "" OR text ~ "") ORDER BY updated DESC',

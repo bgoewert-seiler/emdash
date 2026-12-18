@@ -143,6 +143,29 @@ describe('jira issues plugin', () => {
     });
   });
 
+  it('matches a half-typed last word as a prefix', async () => {
+    mockSearchForIssues.mockResolvedValueOnce({ issues: [jiraIssue('WEB-1087')] });
+
+    const result = await issues.searchIssues(makeHost(), {
+      searchTerm: ' drone produc ',
+      limit: 5,
+    });
+
+    expect(result).toEqual({
+      success: true,
+      data: [expect.objectContaining({ identifier: 'WEB-1087' })],
+    });
+    expect(searchParams(0).jql).toBe('text ~ "drone produc*" ORDER BY updated DESC');
+  });
+
+  it('leaves terms ending in punctuation unchanged', async () => {
+    mockSearchForIssues.mockResolvedValueOnce({ issues: [] });
+
+    await issues.searchIssues(makeHost(), { searchTerm: 'product*', limit: 5 });
+
+    expect(searchParams(0).jql).toBe('text ~ "product*" ORDER BY updated DESC');
+  });
+
   it('returns an empty list for empty search terms without creating a client', async () => {
     const result = await issues.searchIssues(makeHost(), {
       searchTerm: '   ',
