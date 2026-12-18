@@ -1,7 +1,7 @@
 /**
  * Property: for every search term, the JQL Jira search sends is the fixed query shape with the
- * term only inside string literals, and each literal reads back as exactly the (trimmed) term. No
- * term can close a literal early or add a clause.
+ * term only inside string literals, and each literal reads back as exactly the (trimmed) term, or
+ * the term plus the prefix `*`. No term can close a literal early or add a clause.
  *
  * Guards the escaping #2313 left (quotes only; a term ending in `\` closed the literal early,
  * fixed later by a07870bc6a): with that escaping put back it fails on the term `\`.
@@ -77,7 +77,8 @@ describe('Jira search JQL', () => {
           '((key = S OR text ~ S)) AND (statusCategory != Done) ORDER BY updated DESC',
         ]).toContain(shape);
         expect(literals.length).toBeGreaterThanOrEqual(1);
-        for (const literal of literals) expect(literal).toBe(searchTerm.trim());
+        const t = searchTerm.trim();
+        for (const literal of literals) expect([t, `${t}*`]).toContain(literal);
       })
     );
   });

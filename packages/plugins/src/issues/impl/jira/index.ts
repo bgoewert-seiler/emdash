@@ -25,6 +25,15 @@ const EPIC_LINK_CLAUSE = /"Epic Link"\s*=\s*([A-Za-z][A-Za-z0-9_]*-\d+)/g;
 const RECENT_CLAUSE = 'updated >= -90d';
 // Resolved work is not something to start a task from; this holds even under a user's own filter.
 const NOT_DONE_CLAUSE = 'statusCategory != Done';
+const ENDS_IN_WORD = /[\p{L}\p{N}]$/u;
+
+/**
+ * Jira's `text ~` matches whole words only, so a half-typed word like "produc" finds nothing.
+ * A trailing `*` makes the last word a prefix; terms with quotes are phrases and stay exact.
+ */
+function toTextQuery(term: string): string {
+  return !term.includes('"') && ENDS_IN_WORD.test(term) ? `${term}*` : term;
+}
 
 export async function listIssues(
   host: ConnectedIntegrationHostContext,
@@ -68,7 +77,8 @@ export async function searchIssues(
   const client = createJiraClient(parsedCredentials.data);
 
   try {
-    const escapedTerm = term.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const escape = (value: string) => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const escapedTerm = escape(term);
     const textClause = `text ~ "${escapedTerm}"`;
     const isKey = JIRA_KEY_PATTERN.test(term);
     const scope = await withEpicSubtasks(client, parsedCredentials.data, filters.data);
@@ -96,7 +106,7 @@ export async function searchIssues(
       ]);
       issues = uniqueByKey([...byKey.flat(), ...byText]).slice(0, limit);
     } else {
-      issues = await search(textClause);
+      issues = await search(`text ~ "${escape(toTextQuery(term))}"`);
     }
 
     return ok(issues.map((issue) => toIssueData(issue, parsedCredentials.data.siteUrl)));
