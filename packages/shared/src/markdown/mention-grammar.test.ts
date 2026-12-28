@@ -1,11 +1,5 @@
-/**
- * mention-grammar.test.ts — unit tests for the shared mention grammar.
- */
-
 import { describe, expect, it } from 'vitest';
 import { AT_BARE_PATTERN, SLASH_PATTERN, stringifyMention } from './mention-grammar';
-
-// ── stringifyMention ─────────────────────────────────────────────────────────
 
 describe('stringifyMention', () => {
   it('emits bare @label for non-file and non-issue kinds', () => {
@@ -68,6 +62,24 @@ describe('stringifyMention', () => {
     ).toBe('@[a.ts](</my dir/some (thing)/a.ts>)');
   });
 
+  it('escapes brackets in the label so dynamic-route filenames round-trip', () => {
+    expect(stringifyMention({ label: '[id].tsx', target: 'src/app/[id].tsx', kind: 'file' })).toBe(
+      '@[\\[id\\].tsx](src/app/[id].tsx)'
+    );
+  });
+
+  it('escapes angle brackets inside an angle-bracket target', () => {
+    expect(stringifyMention({ label: 'a>b.ts', target: '/my dir/a>b.ts', kind: 'file' })).toBe(
+      '@[a>b.ts](</my dir/a\\>b.ts>)'
+    );
+  });
+
+  it('wraps and escapes a target containing backslashes', () => {
+    expect(
+      stringifyMention({ label: 'main.ts', target: 'C:\\Users\\me\\main.ts', kind: 'file' })
+    ).toBe('@[main.ts](<C:\\\\Users\\\\me\\\\main.ts>)');
+  });
+
   it('does NOT wrap an absolute path with no special chars', () => {
     expect(
       stringifyMention({
@@ -78,8 +90,6 @@ describe('stringifyMention', () => {
     ).toBe('@[main.ts](/Users/me/projects/emdash/src/main.ts)');
   });
 });
-
-// ── AT_BARE_PATTERN ───────────────────────────────────────────────────────────
 
 describe('AT_BARE_PATTERN', () => {
   function matchBare(text: string): string | null {
@@ -112,8 +122,6 @@ describe('AT_BARE_PATTERN', () => {
     expect(matchBare('@ foo')).toBeNull();
   });
 });
-
-// ── SLASH_PATTERN ─────────────────────────────────────────────────────────────
 
 describe('SLASH_PATTERN', () => {
   function matchSlash(text: string): string | null {

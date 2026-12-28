@@ -70,6 +70,25 @@ describe('searchSettings', () => {
     expect(searchSettings('zzz-no-such-setting', FIXTURE_INDEX)).toEqual([]);
   });
 
+  it('treats hyphens in the query like spaces', () => {
+    expect(searchSettings('dark-mode', FIXTURE_INDEX).map((e) => e.id)).toEqual(['color-mode']);
+    expect(searchSettings('terminal-font-size', FIXTURE_INDEX).map((e) => e.id)).toEqual([
+      'terminal-font-size',
+    ]);
+  });
+
+  it('matches hyphenated labels from a spaced query', () => {
+    const index: SettingsSearchEntry[] = [
+      { id: 'auto-push-on-create', label: 'Auto-push on create', tab: 'repository' },
+    ];
+    expect(searchSettings('auto push', index).map((e) => e.id)).toEqual(['auto-push-on-create']);
+    expect(searchSettings('auto-push', index).map((e) => e.id)).toEqual(['auto-push-on-create']);
+  });
+
+  it('returns nothing for a punctuation-only query', () => {
+    expect(searchSettings('---', FIXTURE_INDEX)).toEqual([]);
+  });
+
   it('ignores extra whitespace between tokens', () => {
     expect(searchSettings('  terminal   font  ', FIXTURE_INDEX).map((e) => e.id)).toEqual([
       'terminal-font-size',
@@ -133,8 +152,8 @@ describe('SETTINGS_SEARCH_INDEX integrity', () => {
     expect(matchedTabsForQuery('cookies')).toEqual(['browser']);
   });
 
-  it('resolves SettingRow auto-derived ids: slugified labels match entry ids for row-backed settings', () => {
-    // These entries correspond to SettingRow titles rendered as plain strings,
+  it('keeps SettingsRow entry ids stable: slugified labels match entry ids for row-backed settings', () => {
+    // These entries correspond to SettingsRow labels rendered as plain strings,
     // so their id must equal slugifySettingLabel(label) for stable search targets.
     const rowBackedIds = [
       'privacy-telemetry',

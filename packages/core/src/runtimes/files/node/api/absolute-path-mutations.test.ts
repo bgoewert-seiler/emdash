@@ -1,20 +1,30 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import {
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { ok } from '@emdash/shared';
 import { client, connect, memoryTransportPair, serve } from '@emdash/wire/rpc';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { filesContract, listingEntryName } from '#runtimes/files/api';
 import { FilesRuntime, type FilesRuntimeOptions } from '#runtimes/files/node/files-runtime';
-import { relativePath, runtimeRoot } from '#runtimes/files/node/testing/paths';
-import type { IWatchService, WatchEvent, WatchOptions } from '#services/fs-watch/api';
+import {
+  makeRoot as makeTempRoot,
+  relativePath,
+  runtimeRoot,
+} from '#runtimes/files/node/testing/paths';
+import { SilentWatcher } from '#runtimes/files/node/testing/watchers';
 import { createFilesController } from './controller';
 
-const roots: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
-});
+const NAMES_FOLD_CASE = await namesFoldCase();
 
 describe('files runtime fs mutations', () => {
   it('creates files and directories at absolute paths', async () => {
@@ -119,6 +129,128 @@ describe('files runtime fs mutations', () => {
       await dispose();
     }
   });
+
+  it('concurrent moves to one destination do not overwrite', async () => {
+    const dir = await makeDir();
+    await writeFile(path.join(dir, 'first.txt'), 'first\n');
+    await writeFile(path.join(dir, 'second.txt'), 'second\n');
+    const { connection, dispose } = await makeRuntime();
+
+    try {
+      const [first, second] = await Promise.all([
+        connection.api.fs.move({
+          from: runtimeRoot(path.join(dir, 'first.txt')),
+          to: runtimeRoot(path.join(dir, 'destination.txt')),
+        }),
+        connection.api.fs.move({
+          from: runtimeRoot(path.join(dir, 'second.txt')),
+          to: runtimeRoot(path.join(dir, 'destination.txt')),
+        }),
+      ]);
+
+      expect([first, second].filter((result) => result.success)).toHaveLength(1);
+      const failures = [first, second].filter((result) => !result.success);
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toMatchObject({ success: false, error: { type: 'already-exists' } });
+      const survivingData = await Promise.all([
+        readFile(path.join(dir, 'first.txt'), 'utf8').catch(() => null),
+        readFile(path.join(dir, 'second.txt'), 'utf8').catch(() => null),
+        readFile(path.join(dir, 'destination.txt'), 'utf8'),
+      ]);
+      expect(survivingData.filter((value): value is string => value !== null).sort()).toEqual([
+        'first\n',
+        'second\n',
+      ]);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('orders concurrent moves with Unicode-equivalent paths without deadlocking', async () => {
+    const dir = await makeDir();
+    const composed = path.join(dir, 'café.txt');
+    const decomposed = path.join(dir, 'cafe\u0301.txt');
+    await writeFile(composed, 'composed\n');
+    await writeFile(decomposed, 'decomposed\n');
+    const { connection, dispose } = await makeRuntime();
+
+    try {
+      const moves = Array.from({ length: 6 }, (_, index) =>
+        connection.api.fs.move(
+          index % 2 === 0
+            ? { from: runtimeRoot(composed), to: runtimeRoot(decomposed) }
+            : { from: runtimeRoot(decomposed), to: runtimeRoot(composed) }
+        )
+      );
+      const results = await settlesWithin(Promise.all(moves), 1_000);
+
+      expect(results).toHaveLength(6);
+      expect(results.every((result) => !result.success)).toBe(true);
+      expect(
+        results.every((result) => !result.success && result.error.type === 'already-exists')
+      ).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it.skipIf(!NAMES_FOLD_CASE)('renames when only the letter case changes', async () => {
+    const dir = await makeDir();
+    await writeFile(path.join(dir, 'Readme.md'), 'hello\n');
+    await writeFile(path.join(dir, 'notes.md'), 'notes\n');
+    const { connection, dispose } = await makeRuntime({ watcher: new SilentWatcher() });
+    const key = { root: runtimeRoot(dir), path: relativePath('') };
+    const listed = async () => {
+      const listing = (await connection.api.listing.state(key, 'listing').snapshot()).data;
+      if (listing.status !== 'ready') return [];
+      return Object.keys(listing.entries).map(listingEntryName).sort();
+    };
+
+    try {
+      expect(await listed()).toEqual(['Readme.md', 'notes.md']);
+      await expect(
+        connection.api.fs.rename({
+          from: runtimeRoot(path.join(dir, 'Readme.md')),
+          to: runtimeRoot(path.join(dir, 'README.md')),
+        })
+      ).resolves.toEqual({ success: true, data: undefined });
+      expect((await readdir(dir)).sort()).toEqual(['README.md', 'notes.md']);
+      expect(await listed()).toEqual(['README.md', 'notes.md']);
+
+      // A different file that only matches by case is still not replaced.
+      await expect(
+        connection.api.fs.rename({
+          from: runtimeRoot(path.join(dir, 'notes.md')),
+          to: runtimeRoot(path.join(dir, 'readme.md')),
+        })
+      ).resolves.toMatchObject({ success: false, error: { type: 'already-exists' } });
+      await expect(readFile(path.join(dir, 'README.md'), 'utf8')).resolves.toBe('hello\n');
+    } finally {
+      await dispose();
+    }
+  });
+
+  it.skipIf(NAMES_FOLD_CASE)(
+    'does not rename onto a hard link that differs only by case',
+    async () => {
+      const dir = await makeDir();
+      await writeFile(path.join(dir, 'a.txt'), 'shared\n');
+      await link(path.join(dir, 'a.txt'), path.join(dir, 'A.txt'));
+      const { connection, dispose } = await makeRuntime();
+
+      try {
+        await expect(
+          connection.api.fs.rename({
+            from: runtimeRoot(path.join(dir, 'a.txt')),
+            to: runtimeRoot(path.join(dir, 'A.txt')),
+          })
+        ).resolves.toMatchObject({ success: false, error: { type: 'already-exists' } });
+        expect((await readdir(dir)).sort()).toEqual(['A.txt', 'a.txt']);
+      } finally {
+        await dispose();
+      }
+    }
+  );
 
   it('writes whole files with etag preconditions preserved', async () => {
     const dir = await makeDir();
@@ -269,7 +401,7 @@ describe('files runtime fs mutations', () => {
   // folder listings at ack time. The watcher here is a stub that never emits,
   // so every listing update observed after a mutation ack must come from the
   // synchronous republish path.
-  it('reflects fs mutations into listed folders at ack time without the watcher', async () => {
+  it('reflects fs mutations into listed folders at ack time without watcher events', async () => {
     const dir = await makeDir();
     await mkdir(path.join(dir, 'src'));
     await writeFile(path.join(dir, 'src/kept.ts'), 'kept\n');
@@ -338,30 +470,35 @@ async function makeRuntime(options: FilesRuntimeOptions = {}) {
   };
 }
 
-async function makeDir(): Promise<string> {
-  const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'emdash-files-mutations-')));
-  roots.push(dir);
-  return dir;
+const makeDir = () => makeTempRoot('emdash-files-mutations-');
+
+async function settlesWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Operation did not settle within ${timeoutMs}ms`)),
+          timeoutMs
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
-/** Accepts watch registrations but never reports any filesystem events. */
-class SilentWatcher implements IWatchService {
-  private readonly entries = new Map<
-    string,
-    { onEvents: (events: WatchEvent[]) => void; options: WatchOptions }
-  >();
-
-  watch(root: string, onEvents: (events: WatchEvent[]) => void, options: WatchOptions = {}) {
-    this.entries.set(root, { onEvents, options });
-    return {
-      ready: async () => ok(undefined),
-      release: async () => {
-        this.entries.delete(root);
-      },
-    };
-  }
-
-  async dispose(): Promise<void> {
-    this.entries.clear();
+/** Whether this file system treats names that differ only by case as one name. */
+async function namesFoldCase(): Promise<boolean> {
+  const probe = await mkdtemp(path.join(tmpdir(), 'emdash-files-case-'));
+  try {
+    await writeFile(path.join(probe, 'A'), '');
+    return await lstat(path.join(probe, 'a')).then(
+      () => true,
+      () => false
+    );
+  } finally {
+    await rm(probe, { recursive: true, force: true });
   }
 }

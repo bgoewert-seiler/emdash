@@ -3,7 +3,6 @@ import type {
   SessionConfigState,
   SessionMcpServer,
   SessionState,
-  SessionUsage,
   PlanState,
   QueuedPrompt,
   TerminalState,
@@ -39,10 +38,12 @@ import type { ProviderSettingsSnapshot } from '@core/features/conversations/api/
 import { AcpChatPanel } from '@core/features/conversations/browser/acp/acp-chat-panel';
 import { AcpChatStore } from '@core/features/conversations/browser/acp/acp-chat-store';
 import type { AcpLiveSession } from '@core/features/conversations/browser/acp/acp-live-session';
+import { ACP_DRAFT_MAX_LENGTH } from '@core/features/conversations/contributions/mementos';
 import { DraftCommentsStore } from '@core/features/source-control/api/browser/diff-view/stores/draft-comments-store';
 import { openModal } from '@core/manifests/browser/modal-api';
+import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
 import type { AgentMetadata } from '@core/primitives/agents/api';
-import { availableHistory, transcriptSnapshot } from './acp-transcript-fixtures';
+import { availableHistory, idleSession, transcriptSnapshot } from './acp-transcript-fixtures';
 const fixture = vi.hoisted(() => ({
   client: undefined as unknown,
   context: undefined as unknown,
@@ -164,6 +165,14 @@ vi.mock('@core/features/conversations/browser/acp/transcript-file-commands', () 
   createTranscriptFileCommands: () => ({}),
 }));
 
+function mountPanel() {
+  const parent = document.createElement('div');
+  parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
+  parent.className = 'emlight';
+  document.body.append(parent);
+  return { parent, root: createRoot(parent) };
+}
+
 it('ellipsizes the empty composer on one line at narrow widths', async () => {
   const parent = document.createElement('div');
   parent.style.width = '500px';
@@ -260,11 +269,12 @@ it.each(['/foo', '@nomatch', '@file'])(
             onDeleteQueuedPrompt={vi.fn()}
             onSendQueuedPromptNow={vi.fn()}
             onSubmit={vi.fn()}
-            queryMentions={async (q) =>
-              q === 'file'
-                ? [{ kind: 'file', id: 'file.ts', label: 'file.ts', name: 'file.ts' }]
-                : []
-            }
+            mentionProvider={{
+              search: async (q) =>
+                q === 'file'
+                  ? [{ kind: 'file', id: 'file.ts', label: 'file.ts', name: 'file.ts' }]
+                  : [],
+            }}
           />
         )
       );
@@ -317,6 +327,94 @@ it('returns focus to an uncontrolled queued edit after a failed save and clears 
   } finally {
     await act(async () => root.unmount());
     host.remove();
+  }
+});
+
+it('warns only when the visible ACP draft exceeds the saved length, including returned text', async () => {
+  fixture.restored = false;
+  installChatUiRuntime(chatUi);
+  const context = chatUi.createChatContext();
+  fixture.context = context;
+  const store = new AcpChatStore('startup-diagnostic', 'project-1', 'task-1');
+  fixture.store = store;
+  const parent = document.createElement('div');
+  document.body.append(parent);
+  const root = createRoot(parent);
+  const warning = 'This draft is too long to save in full.';
+  const warned = () => parent.textContent?.includes(warning);
+  const setText = (text: string) => act(async () => store.setDraftText(text));
+  const limit = ACP_DRAFT_MAX_LENGTH;
+  const draft = 'a'.repeat(limit);
+  // ComposerForStore reads this once per render. Editing should only update the warning.
+  const render = vi.spyOn(projectAvailabilityUi, 'getLiveActionDisabledReason');
+  try {
+    await act(async () => root.render(<AcpChatPanel />));
+    const input = page.getByRole('textbox');
+    await expect.element(input).toHaveFocus();
+    const editor = input.element();
+    expect(render).toHaveBeenCalled();
+    render.mockClear();
+    await setText(draft.slice(1));
+    await setText(draft);
+    expect(warned()).toBe(false);
+    expect(render).not.toHaveBeenCalled();
+
+    await act(async () => userEvent.keyboard('x'));
+    expect(store.draftText.length).toBe(limit + 1);
+    expect(warned()).toBe(true);
+    const status = parent.querySelector('[role="status"]');
+    expect(status?.textContent).toContain(warning);
+    await act(async () => userEvent.keyboard('y{Backspace}'));
+    expect(parent.querySelector('[role="status"]')).toBe(status);
+    expect(render).not.toHaveBeenCalled();
+    await act(async () => userEvent.keyboard('{Backspace}'));
+    expect(store.draftText.length).toBe(limit);
+    expect(warned()).toBe(false);
+    expect(input.element()).toBe(editor);
+    await expect.element(input).toHaveFocus();
+
+    await setText(draft.slice(2) + '😀');
+    expect(warned()).toBe(false);
+    await setText(draft.slice(1) + '😀');
+    expect(warned()).toBe(true);
+    const edit = { prompt: { id: 'q', text: 'queued' }, text: draft + 'x' };
+    await act(async () => store.setQueuedPromptEdit(edit));
+    expect(warned()).toBe(false);
+    await act(async () => store.setQueuedPromptEdit(null));
+    expect(warned()).toBe(true);
+
+    await setText(draft.slice(14));
+    expect(warned()).toBe(false);
+    const returnedPrompts = ['first', 'second'].map((text) => ({
+      id: text,
+      text,
+      createdAt: 1,
+      updatedAt: 1,
+    }));
+    await act(async () => {
+      runInAction(() => {
+        store.session = {
+          sessionState: {
+            current: () => ({ returnedPrompts, queuedPrompts: [], pendingPermissions: [] }),
+          },
+          config: { current: () => ({ availableCommands: [] }) },
+          mcpServers: { current: () => [] },
+          deleteQueuedPrompt: async () => ok(undefined),
+          dispose: vi.fn(),
+        } as unknown as AcpLiveSession;
+      });
+    });
+    expect(store.draftText.length).toBe(limit + 1);
+    expect(store.draftText.endsWith('\n\nfirst\n\nsecond')).toBe(true);
+    expect(warned()).toBe(true);
+  } finally {
+    render.mockRestore();
+    await act(async () => root.unmount());
+    parent.remove();
+    store.dispose();
+    context.dispose();
+    fixture.store = undefined;
+    fixture.context = undefined;
   }
 });
 
@@ -389,7 +487,6 @@ it('edits and sends queued prompts from explicit row actions without disturbing 
         }),
       },
       config: { current: () => ({ availableCommands: [] }) },
-      usage: { current: () => null },
       mcpServers: { current: () => [] },
       editQueuedPrompt,
       deleteQueuedPrompt,
@@ -400,11 +497,7 @@ it('edits and sends queued prompts from explicit row actions without disturbing 
     } as unknown as AcpLiveSession;
   });
 
-  const parent = document.createElement('div');
-  parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
-  parent.className = 'emlight';
-  document.body.append(parent);
-  const root = createRoot(parent);
+  const { parent, root } = mountPanel();
   const edit = page.getByRole('button', { name: 'Edit queued prompt 1' });
   const start = () => act(async () => edit.click());
   const discard = page.getByRole('button', { name: 'Discard queued prompt changes' });
@@ -617,10 +710,10 @@ it('attaches diff comments only through the mention menu and preserves unsent dr
   installChatUiRuntime(chatUi);
   const context = chatUi.createChatContext({ mentionProvider: chatMentionProvider });
   fixture.context = context;
-  const drafts = new DraftCommentsStore('task-1');
+  const drafts = new DraftCommentsStore();
   fixture.draftComments = drafts;
   const target = { kind: 'working-tree', group: 'disk', path: 'src/app.ts' } as const;
-  const firstId = drafts.addComment({ target, lineNumber: 2, content: 'Rename this variable' });
+  const firstId = drafts.addComment({ target, lineNumber: 2, content: 'Rename this variable' })!;
   const sendPrompt = vi.fn<AcpLiveSession['sendPrompt']>(async () => ok({ queued: false }));
   const store = new AcpChatStore('startup-diagnostic', 'project-1', 'task-1');
   fixture.store = store;
@@ -633,17 +726,12 @@ it('attaches diff comments only through the mention menu and preserves unsent dr
         current: () => ({ canSubmit: true, pendingPermissions: [], queuedPrompts: [] }),
       },
       config: { current: () => ({ availableCommands: [] }) },
-      usage: { current: () => null },
       mcpServers: { current: () => [] },
       sendPrompt,
       dispose: () => {},
     } as unknown as AcpLiveSession;
   });
-  const parent = document.createElement('div');
-  parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
-  parent.className = 'emlight';
-  document.body.append(parent);
-  const root = createRoot(parent);
+  const { parent, root } = mountPanel();
   const selectComments = async (query: string, count: number) => {
     await act(async () => {
       store.composerModel.clear();
@@ -733,11 +821,7 @@ it('starts a fresh session in place when the saved provider session is missing',
       message: 'The agent could not find this saved conversation.',
     };
   });
-  const parent = document.createElement('div');
-  parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
-  parent.className = 'emlight';
-  document.body.append(parent);
-  const root = createRoot(parent);
+  const { parent, root } = mountPanel();
   try {
     await act(async () => root.render(<AcpChatPanel />));
     await expect.element(page.getByRole('button', { name: 'Start fresh session' })).toBeVisible();
@@ -810,15 +894,11 @@ it.each([false, true])(
         store.loadError = null;
       });
     });
-    const parent = document.createElement('div');
-    parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
-    parent.className = 'emlight';
+    const { parent, root } = mountPanel();
     const css = document.createElement('style');
     css.textContent =
       '.relative {position:relative}.absolute {position:absolute}.h-full {height:100%}.overflow-hidden {overflow:hidden}.inset-0 {inset:0}.pointer-events-auto {pointer-events:auto}';
     document.head.append(css);
-    document.body.append(parent);
-    const root = createRoot(parent);
     try {
       await act(async () => root.render(<AcpChatPanel />));
       await vi.waitFor(() =>
@@ -904,15 +984,11 @@ it('restores caret, viewport and undo/redo across conversation and non-chat tab 
       return store ? [{ isActive: true, kind: 'acp-chat', resource: { store } }] : [];
     },
   };
-  const parent = document.createElement('div');
-  parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
-  parent.className = 'emlight';
+  const { parent, root } = mountPanel();
   const css = document.createElement('style');
   css.textContent =
     '.relative {position:relative}.absolute {position:absolute}.h-full {height:100%}.overflow-hidden {overflow:hidden}.inset-0 {inset:0}';
   document.head.append(css);
-  document.body.append(parent);
-  const root = createRoot(parent);
   type Editor = ReturnType<PromptEditorModel['attach']>['editor'];
   const input = () =>
     parent.querySelector<
@@ -1042,25 +1118,10 @@ it.each([
   installChatUiRuntime(chatUi);
   const context = chatUi.createChatContext();
   fixture.context = context;
-  const state = cell<SessionState>({
-    lifecycle: 'closed',
-    suspended: true,
-    activeTurnId: null,
-    transcript: null,
-    pendingPermissions: [],
-    lastStopReason: null,
-    lastTurnErrored: false,
-    queuedPrompts: [],
-    agentTurnActive: false,
-    backgroundAgentCount: 0,
-    isGenerating: false,
-    canSubmit: true,
-    canCancel: false,
-  });
+  const state = cell<SessionState>({ ...idleSession, lifecycle: 'closed', suspended: true });
   const config = cell<SessionConfigState>({
     availableCommands: [],
   });
-  const usage = { contextUsed: 2_500, contextSize: 10_000, cost: null };
   const setOption = vi.fn(async () => ok({ reapplyFailures: [] }));
   const mcpServers = cell<SessionMcpServer[]>([{ name: 'docs', transport: 'http' }]);
   const contract = defineContract({
@@ -1075,7 +1136,7 @@ it.each([
   const session = expose(contract.acp.session, {
     state,
     config,
-    usage: cell(usage),
+    usage: cell(null),
     plan: cell(null),
     agents: cell([]),
     terminals: cell([]),
@@ -1113,15 +1174,11 @@ it.each([
   fixture.client = client(contract, connection);
   const store = new AcpChatStore('startup-diagnostic', 'project-1', 'task-1');
   fixture.store = store;
-  const parent = document.createElement('div');
-  parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
-  parent.className = 'emlight';
+  const { parent, root } = mountPanel();
   const css = document.createElement('style');
   css.textContent =
     '.relative {position:relative}.absolute {position:absolute}.h-full {height:100%}.overflow-hidden {overflow:hidden}.inset-0 {inset:0}';
   document.head.append(css);
-  document.body.append(parent);
-  const root = createRoot(parent);
   const editor = () => parent.querySelector<HTMLElement>('[contenteditable="true"]');
   const editorY = () => editor()!.getBoundingClientRect().top - parent.getBoundingClientRect().top;
   let initialEditorY: number | undefined;
@@ -1231,10 +1288,6 @@ it.each([
     await vi.waitFor(() => expect(store.historyLoading).toBe(false));
     await vi.waitFor(() => expect(store.isEmpty).toBe(!populated));
     await vi.waitFor(() => expect(editor()).not.toBeNull());
-    await vi.waitFor(() => expect(store.usage).toEqual(usage));
-    await expect
-      .element(page.getByRole('button', { name: /Context window/ }))
-      .not.toBeInTheDocument();
     await expect.element(page.getByRole('button', { name: 'Add attachment' })).toBeVisible();
     await expect.element(page.getByRole('button', { name: 'Send message' })).toBeVisible();
     if (populated) expect(editorY()).toBeGreaterThan(500);
@@ -1329,7 +1382,6 @@ it.each([
 it.each([
   'history',
   'config',
-  'usage',
   'plan',
   'terminals',
   'mcpServers',
@@ -1363,16 +1415,10 @@ it.each([
       lastCommittedTurnSeq: null,
     };
     const state = cell<SessionState>({
+      ...idleSession,
       lifecycle: 'working',
       activeTurnId: 'control-turn',
-      pendingPermissions: [],
-      lastStopReason: null,
-      lastTurnErrored: false,
-      queuedPrompts: [],
-      agentTurnActive: false,
-      backgroundAgentCount: 0,
       isGenerating: true,
-      canSubmit: true,
       canCancel: true,
       transcript: { ...position, activeTurn: current },
     });
@@ -1382,7 +1428,6 @@ it.each([
     };
     const states = {
       config: cell<SessionConfigState | undefined>(configValue),
-      usage: cell<SessionUsage | null | undefined>(null),
       plan: cell<PlanState | null | undefined>(null),
       terminals: cell<TerminalState[] | undefined>([]),
       mcpServers: cell<SessionMcpServer[] | undefined>([]),
@@ -1401,6 +1446,7 @@ it.each([
     const session = expose(contract.acp.session, {
       ...states,
       state,
+      usage: cell(null),
       agents: cell([]),
       mcpServers:
         delayed === 'mcp-acquisition' || delayed === 'mcp-failure'
@@ -1456,7 +1502,6 @@ it.each([
       if (delayed === 'history') expect(store.historyLoading).toBe(true);
       gate.resolve();
       states.config.set(configValue);
-      states.usage.set(null);
       states.plan.set(null);
       states.terminals.set([]);
       states.mcpServers.set([]);
@@ -1513,17 +1558,12 @@ it('ignores files dropped on the composer until the live session is usable again
         current: () => ({ canSubmit: true, pendingPermissions: [], queuedPrompts: [] }),
       },
       config: { current: () => ({ availableCommands: [] }) },
-      usage: { current: () => null },
       mcpServers: { current: () => [] },
       sendPrompt: vi.fn(async () => ok({ queued: false })),
       dispose: () => {},
     } as unknown as AcpLiveSession;
   });
-  const parent = document.createElement('div');
-  parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
-  parent.className = 'emlight';
-  document.body.append(parent);
-  const root = createRoot(parent);
+  const { parent, root } = mountPanel();
   const drop = () =>
     act(async () => {
       const target = parent.querySelector('.prompt-editor-content');
@@ -1552,3 +1592,88 @@ it('ignores files dropped on the composer until the live session is usable again
     parent.remove();
   }
 });
+
+it.each(['drop', 'paste'] as const)(
+  'reports an unsupported image by what happened to it: %s',
+  async (action) => {
+    await page.viewport(1100, 800);
+    Object.assign(fixture, {
+      restored: false,
+      providerId: 'codex',
+      savedOptions: {},
+      settings: undefined,
+      agents: [],
+      pane: undefined,
+      draftComments: undefined,
+    });
+    installChatUiRuntime(chatUi);
+    const context = chatUi.createChatContext({ mentionProvider: chatMentionProvider });
+    fixture.context = context;
+    const store = new AcpChatStore('startup-diagnostic', 'project-1', 'task-1');
+    fixture.store = store;
+    const upload = vi.spyOn(store, 'uploadAttachment').mockResolvedValue({
+      id: 'att-1',
+      name: 'logo.svg',
+      mimeType: 'image/svg+xml',
+      targetPath: '/workspace/logo.svg',
+      pathStyle: 'posix',
+    });
+    runInAction(() => {
+      store.historyLoading = false;
+      store.session = {
+        usable: true,
+        sessionState: {
+          current: () => ({ canSubmit: true, pendingPermissions: [], queuedPrompts: [] }),
+        },
+        config: { current: () => ({ availableCommands: [] }) },
+        mcpServers: { current: () => [] },
+        sendPrompt: vi.fn(async () => ok({ queued: false })),
+        dispose: () => {},
+      } as unknown as AcpLiveSession;
+    });
+    const parent = document.createElement('div');
+    parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
+    parent.className = 'emlight';
+    document.body.append(parent);
+    const root = createRoot(parent);
+    const errorToast = vi.spyOn(toast, 'error').mockImplementation(() => 'error');
+    const infoToast = vi.spyOn(toast, 'info').mockImplementation(() => 'info');
+    try {
+      await act(async () => root.render(<AcpChatPanel />));
+      await act(async () => {
+        const data = new DataTransfer();
+        data.items.add(new File(['<svg/>'], 'logo.svg', { type: 'image/svg+xml' }));
+        const init = { bubbles: true, cancelable: true };
+        parent
+          .querySelector('.prompt-editor-content')!
+          .dispatchEvent(
+            action === 'drop'
+              ? new DragEvent('drop', { ...init, dataTransfer: data })
+              : new ClipboardEvent('paste', { ...init, clipboardData: data })
+          );
+      });
+      if (action === 'drop') {
+        await vi.waitFor(() =>
+          expect(infoToast).toHaveBeenCalledWith('Image attached as a file', {
+            description: 'logo.svg is not a PNG, JPEG, GIF, or WebP image.',
+          })
+        );
+        expect(errorToast).not.toHaveBeenCalled();
+        expect(upload).toHaveBeenCalledOnce();
+        expect(store.draftText.match(/\/workspace\/logo\.svg/g)).toHaveLength(1);
+      } else {
+        await vi.waitFor(() =>
+          expect(errorToast).toHaveBeenCalledWith('Unsupported image format', expect.anything())
+        );
+        expect(upload).not.toHaveBeenCalled();
+      }
+    } finally {
+      errorToast.mockRestore();
+      infoToast.mockRestore();
+      await act(async () => root.unmount());
+      store.dispose();
+      context.dispose();
+      parent.remove();
+    }
+  }
+);

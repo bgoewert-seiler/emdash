@@ -10,34 +10,35 @@ import { PassThrough } from 'node:stream';
 import type { Client } from '@agentclientprotocol/sdk';
 import { createScope } from '@emdash/shared/concurrency';
 import { noopLogger } from '@emdash/shared/logger';
+import { mulberry32 } from '@emdash/shared/testing';
 import { vi } from 'vitest';
 import type { CommandSpec } from '#primitives/exec/api';
 import type { HostDependencyResolver } from '#primitives/host-dependencies/api';
 import type {
   AcpFs,
   AcpProcessHandle,
-  AcpProcessHost,
   AcpTerminalExit,
   AcpTerminalProcess,
 } from '#runtimes/acp/api/transport';
 import type { AgentTerminalHooks } from '#runtimes/acp/node/agent-ports/terminal-manager';
-import type { AcpRuntimeDeps, AcpStartInput } from '#runtimes/acp/node/runtime/types';
+import type {
+  AcpRuntimeDeps,
+  AcpRuntimeProcessHost,
+  AcpStartInput,
+} from '#runtimes/acp/node/runtime/types';
 import {
   AgentPluginHost,
   createPluginRegistry,
   type AcpAgentApi,
   type CLIAgentPluginProvider,
   type IAcpBehavior,
+  type McpServerRegistration,
   type ResolvedAuthProvider,
 } from '#services/agent-plugins/api/plugins';
 import type { IExecutionContext } from '#services/exec/api';
-import { FakePtySpawner } from '#services/pty/testing';
 import { createMemorySessionIntentStore } from '#services/session-intents/api';
 
-/**
- * Creates recording terminal hooks.
- * `emitted(field)` returns all objects emitted via that method.
- */
+/** Creates recording terminal hooks. */
 export function createRecordingListener() {
   const terminalCreated: {
     conversationId: string;
@@ -72,12 +73,6 @@ export function createRecordingListener() {
     terminalOutput,
     terminalExit,
     terminalReleased,
-    clear() {
-      terminalCreated.length = 0;
-      terminalOutput.length = 0;
-      terminalExit.length = 0;
-      terminalReleased.length = 0;
-    },
   };
 }
 
@@ -120,26 +115,7 @@ export class FakeAcpAgent implements AcpAgentApi {
       return this;
     },
   };
-
-  reset() {
-    this.initialize = vi.fn().mockResolvedValue({
-      protocolVersion: 1,
-      agentCapabilities: { loadSession: true },
-    });
-    this.newSession = vi.fn().mockResolvedValue({ sessionId: 'session-1' });
-    this.loadSession = vi.fn().mockResolvedValue({});
-    this.closeSession = vi.fn().mockResolvedValue({});
-    this.cancel = vi.fn().mockResolvedValue({});
-    this.prompt = vi.fn().mockResolvedValue({ stopReason: 'end_turn' });
-    this.setSessionConfigOption = vi.fn().mockResolvedValue({});
-    this.setSessionMode = vi.fn().mockResolvedValue({});
-    this.capturedClient = null;
-  }
 }
-
-// ---------------------------------------------------------------------------
-// FakeAcpTerminalProcess
-// ---------------------------------------------------------------------------
 
 /**
  * A controllable fake AcpTerminalProcess for use in tests.
@@ -208,10 +184,9 @@ export const fakeAcpFs: AcpFs = {
   mkdir: vi.fn().mockResolvedValue(undefined),
 };
 
-export class FakeAcpProcessHost implements AcpProcessHost {
+export class FakeAcpProcessHost implements AcpRuntimeProcessHost {
   readonly fs: AcpFs = fakeAcpFs;
   private readonly handles: FakeAcpProcessHandle[] = [];
-  private readonly terminalProcs: FakeAcpTerminalProcess[] = [];
   /** When set, the next spawnTerminal call returns this instance. */
   nextTerminal: FakeAcpTerminalProcess | null = null;
   readonly spawnTerminalFn =
@@ -222,11 +197,6 @@ export class FakeAcpProcessHost implements AcpProcessHost {
         cwd: string;
       }) => Promise<AcpTerminalProcess>
     >();
-
-  resolveSpawnContext = vi.fn().mockResolvedValue({
-    cli: '/usr/local/bin/fake-agent',
-    agentEnv: {},
-  });
 
   async spawn(_spec: {
     command: string;
@@ -246,7 +216,6 @@ export class FakeAcpProcessHost implements AcpProcessHost {
   }): Promise<AcpTerminalProcess> {
     const proc = this.nextTerminal ?? new FakeAcpTerminalProcess();
     this.nextTerminal = null;
-    this.terminalProcs.push(proc);
     this.spawnTerminalFn(spec);
     return proc;
   }
@@ -260,21 +229,18 @@ export class FakeAcpProcessHost implements AcpProcessHost {
   get allHandles(): FakeAcpProcessHandle[] {
     return this.handles;
   }
-
-  get lastTerminalProc(): FakeAcpTerminalProcess {
-    const p = this.terminalProcs.at(-1);
-    if (!p) throw new Error('FakeAcpProcessHost: no terminal spawned yet');
-    return p;
-  }
-
-  get allTerminalProcs(): FakeAcpTerminalProcess[] {
-    return this.terminalProcs;
-  }
 }
 
 type AcpHarnessOptions = Partial<AcpRuntimeDeps> & {
   acpBehavior?: IAcpBehavior;
   authProvider?: ResolvedAuthProvider;
+  mcp?: TestMcpProvider;
+};
+
+/** MCP support for the test provider: the servers its config file holds. */
+type TestMcpProvider = {
+  agentLoadsConfig?: boolean;
+  servers: McpServerRegistration[];
 };
 
 export function testPluginHost(
@@ -282,8 +248,10 @@ export function testPluginHost(
     providerId?: string;
     acpBehavior?: IAcpBehavior;
     authProvider?: ResolvedAuthProvider;
+    mcp?: TestMcpProvider;
   } = {}
 ): AgentPluginHost {
+  const { mcp } = options;
   const providerId = options.providerId ?? 'claude';
   const registry = createPluginRegistry<CLIAgentPluginProvider>();
 
@@ -302,10 +270,23 @@ export function testPluginHost(
         installCommands: {},
         updates: { kind: 'none' },
       },
+      mcp: mcp
+        ? {
+            kind: 'supported',
+            scope: 'global',
+            supportedTransports: ['stdio', 'http'],
+            agentLoadsConfig: mcp.agentLoadsConfig,
+          }
+        : { kind: 'none' },
     },
     behavior: {
       acp: options.acpBehavior,
       auth: options.authProvider?.behavior,
+      mcp: mcp && {
+        readServers: async () => structuredClone(mcp.servers),
+        writeServers: async () => {},
+        removeServer: async () => {},
+      },
     },
   } as unknown as CLIAgentPluginProvider);
 
@@ -336,10 +317,9 @@ function fakeDependencies(providerId: string): HostDependencyResolver {
 }
 
 export function makeAcpHarness(options: AcpHarnessOptions = {}) {
-  const { acpBehavior, authProvider, ...depOverrides } = options;
+  const { acpBehavior, authProvider, mcp, ...depOverrides } = options;
   const agent = new FakeAcpAgent();
   const fakeHost = new FakeAcpProcessHost();
-  const ptySpawner = new FakePtySpawner();
 
   const deps: AcpRuntimeDeps = {
     agentHost:
@@ -353,6 +333,7 @@ export function makeAcpHarness(options: AcpHarnessOptions = {}) {
           name: 'Claude Code',
           auth: { kind: 'none' },
         },
+        mcp,
       }),
     host: fakeHost,
     resolveAttachment: vi.fn().mockResolvedValue({ data: '', mimeType: 'image/png' }),
@@ -371,7 +352,6 @@ export function makeAcpHarness(options: AcpHarnessOptions = {}) {
       return fakeHost.allHandles;
     },
     agent,
-    ptySpawner,
     client(): Client {
       if (!agent.capturedClient) {
         throw new Error('capturedClient is null — has startSession() been called?');
@@ -383,7 +363,6 @@ export function makeAcpHarness(options: AcpHarnessOptions = {}) {
 
 function fakeExec(): IExecutionContext {
   return {
-    supportsLocalSpawn: false,
     async exec() {
       throw new Error('missing');
     },
@@ -410,14 +389,21 @@ function fakePluginFs() {
   };
 }
 
-export function makeStartInput(
-  overrides: Partial<AcpStartInput> & { conversationId?: string } = {}
-): AcpStartInput {
+export function makeStartInput(overrides: Partial<AcpStartInput> = {}): AcpStartInput {
   return {
-    conversationId: overrides.conversationId ?? 'conv-1',
+    conversationId: 'conv-1',
     providerId: 'claude',
     cwd: '/tmp/workspace',
     sessionId: null,
     ...overrides,
+  };
+}
+
+export function rng(seed: number) {
+  const next = mulberry32(seed);
+  return {
+    int: (n: number) => Math.floor(next() * n),
+    pick: <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!,
+    chance: (p: number) => next() < p,
   };
 }

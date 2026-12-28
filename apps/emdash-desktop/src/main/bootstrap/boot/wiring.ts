@@ -1,12 +1,10 @@
 import type { EmdashAccountService } from '@core/features/account/node/services/emdash-account-service';
+import { submitFeedback } from '@core/features/account/node/submit-feedback';
 import { provisionWorkspaceErrorToWorkspaceError } from '@core/features/workspaces/node/wire-controller';
 import type { DesktopControllerContext } from '@core/manifests/node/controllers';
 import { appOperations } from '@main/core/app/controller';
 import { terminalFileSources } from '@main/core/app/persist-terminal-attachment';
-import {
-  createDependencyManagerResolver,
-  ensureAgentDependenciesProbed,
-} from '@main/core/dependencies/dependency-managers';
+import { ensureAgentDependenciesProbed } from '@main/core/dependencies/dependency-managers';
 import { getTerminalColorEnv } from '@main/core/terminal-shell/color-env';
 import { withCompensation } from '@main/core/utils/compensation';
 import { getGitExecutable } from '@main/core/utils/exec';
@@ -47,14 +45,10 @@ export function createDesktopWireOptions(
 ): DesktopControllerOptions {
   const taskService = services.taskService;
   const github = services.github;
-  const getDependencyManager = createDependencyManagerResolver(runtimes.clients.hostDependencies);
   return {
     terminalFileSources,
     accountService: services.account,
-    agentDependencies: {
-      ensureAgentDependenciesProbed,
-      getDependencyManager,
-    },
+    agentDependencies: { ensureAgentDependenciesProbed },
     appSettings: database.appSettings,
     automations: services.automations,
     browserOperations,
@@ -85,7 +79,8 @@ export function createDesktopWireOptions(
       shutdownReady: () => appOperations.shutdownReady(),
       openIn: (input) => appOperations.openIn(input),
       checkInstalledApps: () => appOperations.checkInstalledApps(),
-      listInstalledFonts: (input) => appOperations.listInstalledFonts(input),
+      checkLegacyMsiInstall: () => appOperations.checkLegacyMsiInstall(),
+      listInstalledFonts: () => appOperations.listInstalledFonts(),
       openSelectDirectoryDialog: (input) => appOperations.openSelectDirectoryDialog(input),
       openSelectAudioFileDialog: (input) => appOperations.openSelectAudioFileDialog(input),
       saveTextFile: (input) => appOperations.saveTextFile(input),
@@ -94,16 +89,23 @@ export function createDesktopWireOptions(
       toggleMaximizeWindow: () => appOperations.toggleMaximizeWindow(),
       closeWindow: () => appOperations.closeWindow(),
       isWindowMaximized: () => appOperations.isWindowMaximized(),
-      getAppVersion: () => appOperations.getAppVersion(),
-      getElectronVersion: () => appOperations.getElectronVersion(),
       getPlatform: () => appOperations.getPlatform(),
       getPlatformDisplayName: () => appOperations.getPlatformDisplayName(),
       getDiagnosticLogAttachment: () => appOperations.getDiagnosticLogAttachment(),
-      submitFeedback: (input) => appOperations.submitFeedback(input),
+      submitFeedback: (input) => submitFeedback(services.account, log, input),
     },
     hostIsReachable: services.hostIsReachable,
     issueProviders: services.issueProviders,
-    legacyPortOperations,
+    legacyPortOperations: {
+      ...legacyPortOperations,
+      runImport: async (input) => {
+        const result = await legacyPortOperations.runImport(input);
+        // The import clears and refills the live database without entity events, so nothing
+        // else indexes the rows it brings in.
+        if (result.success) services.search.rebuildIndex();
+        return result;
+      },
+    },
     logger: log,
     loggingOperations: {
       writeRendererLog: (input) => writeRendererLogEntry(input),

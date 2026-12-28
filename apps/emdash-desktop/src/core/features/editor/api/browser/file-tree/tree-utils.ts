@@ -4,6 +4,7 @@ import type {
   SymlinkTargetKind,
 } from '@emdash/core/runtimes/files/api';
 import { compareFileNames } from '@emdash/shared/util';
+import { normalizeFileTreePath } from '@emdash/ui/react/components';
 
 export type FileNodeId = string;
 
@@ -40,14 +41,6 @@ export type ChildrenById<T extends VisibleFileNode = RenderableFileNode> = Map<
   FileNodeId | null,
   readonly T[]
 >;
-
-export function normalizeFileTreePath(path: string): string {
-  const slashPath = path.replace(/\\/g, '/');
-  const unc = slashPath.startsWith('//');
-  const normalized = `${unc ? '//' : ''}${slashPath.slice(unc ? 2 : 0).replace(/\/+/g, '/')}`;
-  if (normalized === '/') return normalized;
-  return normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
-}
 
 export function makeNode(filePath: string, type: 'file' | 'directory'): NestedFileNode {
   const path = normalizeFileTreePath(filePath);
@@ -176,5 +169,6 @@ function parentPathForNormalizedPath(path: string): string | null {
 }
 
 function joinPath(root: string, relative: string): string {
-  return relative ? normalizeFileTreePath(`${root}/${relative}`) : normalizeFileTreePath(root);
+  if (!relative) return normalizeFileTreePath(root);
+  return normalizeFileTreePath(root === '/' ? '/' + relative : root + '/' + relative);
 }

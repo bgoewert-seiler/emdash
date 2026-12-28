@@ -20,6 +20,7 @@ import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
 import { sshConnections } from '@core/services/app-db/node/schema';
+import { conversationWireEvents } from '../event-host';
 import { getProviderSettingsService } from '../provider-settings-service';
 import { ConversationSyncService } from './conversation-sync-service';
 
@@ -101,9 +102,12 @@ describe('ConversationSyncService', () => {
   let hostRecords: Cell<ConversationRecords>;
   let recordsHost: ReturnType<typeof expose<typeof conversationsContract.records>>;
   let wire: TestWire<typeof conversationsContract>;
+  let hostWire: (records: typeof recordsHost) => TestWire<typeof conversationsContract>;
   let service: ConversationSyncService;
   let hostReachable: boolean;
   let acpClient: unknown;
+  let conversationsClient: unknown;
+  let onError: ReturnType<typeof vi.fn<(context: string, error: unknown) => void>>;
   let patchConfig: ReturnType<typeof vi.fn<() => never>>;
 
   beforeEach(async () => {
@@ -114,31 +118,35 @@ describe('ConversationSyncService', () => {
       throw new Error('not exercised by the sync service');
     };
     patchConfig = vi.fn(unused);
-    wire = createTestWire(
-      conversationsContract,
-      createController(conversationsContract, {
-        records: recordsHost,
-        create: unused,
-        rename: unused,
-        patchConfig,
-        delete: unused,
-        reports: {
-          sessionStarted: unused,
-          providerSessionId: unused,
-          sessionActivity: unused,
-          sessionEnded: unused,
-        },
-      })
-    );
+    hostWire = (records) =>
+      createTestWire(
+        conversationsContract,
+        createController(conversationsContract, {
+          records,
+          create: unused,
+          rename: unused,
+          patchConfig,
+          delete: unused,
+          reports: {
+            sessionStarted: unused,
+            providerSessionId: unused,
+            sessionActivity: unused,
+            sessionEnded: unused,
+          },
+        })
+      );
+    wire = hostWire(recordsHost);
+    conversationsClient = wire.client;
+    onError = vi.fn();
     hostReachable = true;
     acpClient = undefined;
     const broker = {
       client: async () =>
         hostReachable
-          ? { success: true, data: { conversations: wire.client, acp: acpClient } }
+          ? { success: true, data: { conversations: conversationsClient, acp: acpClient } }
           : { success: false, error: { type: 'host-unavailable' } },
     } as unknown as RuntimeBroker;
-    service = new ConversationSyncService({ db: fixture.db, runtimes: broker });
+    service = new ConversationSyncService({ db: fixture.db, runtimes: broker, onError });
   });
 
   afterEach(async () => {
@@ -265,6 +273,46 @@ describe('ConversationSyncService', () => {
     }
   });
 
+  it('projects peer titles to linked ACP tabs only after cache commit, once per change', async () => {
+    fixture.sqlite.exec(`
+      INSERT INTO projects (id, name) VALUES ('p','Project');
+      INSERT INTO tasks (id,project_id,name,status) VALUES ('t','p','Task','running');
+    `);
+    registry().register({
+      id: 'c',
+      projectId: 'p',
+      taskId: 't',
+      title: 'Initial',
+      provider: 'codex',
+      type: 'acp',
+      location: 'local',
+    });
+    const emit = vi.spyOn(conversationWireEvents, 'emit').mockImplementation(() => {
+      expect(registry().getLive('c')?.title).toBe('Peer');
+    });
+    try {
+      const record = hostRecord({ conversationId: 'c', title: 'Initial' });
+      setHostRecords(record);
+      await service.attachHost(LOCAL_HOST_REF);
+      setHostRecords({ ...record, title: 'Peer' });
+      await setImmediate();
+      expect(registry().getLive('c')?.title).toBe('Peer');
+      expect(emit).toHaveBeenCalledWith(undefined, {
+        type: 'changed',
+        conversationId: 'c',
+        projectId: 'p',
+        taskId: 't',
+        changes: { title: 'Peer' },
+      });
+      setHostRecords({ ...record, title: 'Peer', lastSessionActivityAt: 100 });
+      await setImmediate();
+      await service.attachHost(LOCAL_HOST_REF);
+      expect(emit).toHaveBeenCalledTimes(1);
+    } finally {
+      emit.mockRestore();
+    }
+  });
+
   it('applies initial host state and then diffs through the same path', async () => {
     setHostRecords(hostRecord({ conversationId: 'conv-1', title: 'Pre-existing' }));
 
@@ -300,6 +348,7 @@ describe('ConversationSyncService', () => {
       hostRecord({ conversationId: 'conv-1', title: 'Renamed while detached' }),
       hostRecord({ conversationId: 'conv-2', title: 'While detached' })
     );
+    await setImmediate();
     expect(registry().getLive('conv-2')).toBeUndefined();
 
     // ...and the reattach's initial state alone recovers everything.
@@ -308,6 +357,32 @@ describe('ConversationSyncService', () => {
       expect(registry().getLive('conv-2')).toMatchObject({ title: 'While detached' });
       expect(registry().getLive('conv-1')).toMatchObject({ title: 'Renamed while detached' });
     });
+  });
+
+  it('ignores an error snapshot and keeps host conversations', async () => {
+    setHostRecords(hostRecord({ conversationId: 'conv-1', title: 'Kept' }));
+    await service.attachHost(LOCAL_HOST_REF);
+    await vi.waitFor(() => expect(registry().getLive('conv-1')).toBeDefined());
+    const before = registry().getLive('conv-1');
+    service.detachHost(LOCAL_HOST_REF);
+
+    const failure = new Error('Connection lost');
+    const failing = expose(conversationsContract.records, {
+      list: () => {
+        throw failure;
+      },
+    });
+    const failingWire = hostWire(failing);
+    conversationsClient = failingWire.client;
+    try {
+      await service.attachHost(LOCAL_HOST_REF);
+      expect.soft(registry().getLive('conv-1')).toEqual(before);
+      expect(onError).toHaveBeenCalledWith('conversation snapshot sync', expect.anything());
+    } finally {
+      service.detachHost(LOCAL_HOST_REF);
+      await failing.dispose();
+      await failingWire.dispose();
+    }
   });
 
   it('serves cached observations when the host is unreachable; nothing errors, nothing sweeps', async () => {

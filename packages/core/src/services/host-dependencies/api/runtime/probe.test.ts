@@ -1,6 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { IExecutionContext } from '#primitives/exec/api';
-import { probeHostElevation } from './probe';
+import { probeCommandPaths, probeHostElevation } from './probe';
+
+describe('PATH lookups', () => {
+  it.each([
+    ['windows', 'where', ['claude']],
+    ['macos', 'which', ['-a', 'claude']],
+    ['linux', 'which', ['-a', 'claude']],
+  ] as const)('treats exit 1 as a completed miss on %s', async (platform, file, args) => {
+    const ctx = createExec();
+    vi.mocked(ctx.exec).mockRejectedValue(Object.assign(new Error('not found'), { exitCode: 1 }));
+    expect(await probeCommandPaths('claude', ctx, platform)).toEqual({ success: true, data: [] });
+    expect(ctx.exec).toHaveBeenCalledExactlyOnceWith(file, args, { timeout: 5000 });
+  });
+});
 
 describe('probeHostElevation', () => {
   it('returns null on windows without probing', async () => {
@@ -34,8 +47,6 @@ function createExec(
   options: { uid?: string; sudo?: boolean | 'password' } = {}
 ): IExecutionContext {
   return {
-    root: '',
-    supportsLocalSpawn: true,
     exec: vi.fn(async (command, args = []) => {
       if (command === 'id' && args[0] === '-u') {
         return { stdout: `${options.uid ?? '1000'}\n`, stderr: '' };

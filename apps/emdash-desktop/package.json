@@ -1,6 +1,6 @@
 {
   "name": "@emdash/emdash-desktop",
-  "version": "1.2.19",
+  "version": "1.2.29",
   "description": "A cross-platform Electron app that orchestrates multiple coding agents in parallel",
   "keywords": [
     "claude",
@@ -20,8 +20,8 @@
   "scripts": {
     "dev": "node ../../tooling/scripts/ensure-packages-built.mjs && LOG_LEVEL=debug EMDASH_LOG_FILE=.emdash-logs/emdash.log electron-vite dev",
     "dev:debug": "node ../../tooling/scripts/ensure-packages-built.mjs && VITE_LOG_LEVEL=debug LOG_LEVEL=debug EMDASH_LOG_FILE=.emdash-logs/emdash.log electron-vite dev",
-    "dev:main": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --watch main",
-    "dev:renderer": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --watch renderer",
+    "dev:main": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --watch",
+    "dev:renderer": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --rendererOnly",
     "doctor": "tsx scripts/doctor.ts",
     "boot:bench": "tsx scripts/boot-bench.ts",
     "db:generate": "tsx scripts/db-generate.ts",
@@ -43,19 +43,17 @@
     "rebuild": "electron-rebuild -f --only=better-sqlite3",
     "clean": "rm -rf node_modules dist",
     "reset": "pnpm run clean && pnpm install",
-    "lint": "node --test ../../tooling/oxlint/rules/*.test.js ../../tooling/oxlint/scripts/*.test.mjs && oxlint .",
+    "lint": "node --test ../../tooling/oxlint/rules/*.test.js && oxlint .",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "typecheck": "tsgo --noEmit -p tsconfig.browser.json && tsgo --noEmit -p tsconfig.node.json && tsgo --noEmit -p scripts/release/tsconfig.json"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^1.9.0",
-    "@emdash/chat-ui": "workspace:*",
     "@emdash/core": "workspace:*",
     "@emdash/plugins": "workspace:*",
     "@emdash/shared": "workspace:*",
     "@emdash/theme": "workspace:*",
-    "@emdash/ui": "workspace:*",
     "@emdash/wire": "workspace:*",
     "@fontsource-variable/inter": "^5.2.8",
     "@fontsource-variable/jetbrains-mono": "5.2.8",
@@ -74,7 +72,7 @@
     "ignore": "^5.3.1",
     "jsonc-parser": "^3.3.1",
     "nbranch": "^0.1.1",
-    "node-pty": "1.1.0",
+    "node-pty": "1.2.0-beta.14",
     "pidusage": "^4.0.1",
     "pyright": "1.1.414",
     "smol-toml": "^1.9.1",
@@ -92,6 +90,8 @@
     "@dnd-kit/utilities": "^3.2.2",
     "@electron/notarize": "^2.5.0",
     "@electron/rebuild": "^4.2.1",
+    "@emdash/chat-ui": "workspace:*",
+    "@emdash/ui": "workspace:*",
     "@monaco-editor/react": "^4.7.0",
     "@tailwindcss/vite": "^4.3.5",
     "@tanstack/react-form": "^1.28.4",
@@ -148,7 +148,7 @@
     "yaml": "^2.9.0"
   },
   "engines": {
-    "node": ">=24.0.0",
+    "node": "^24.15.0 || >=26.0.0",
     "pnpm": ">=10.28.0"
   },
   "nx": {
@@ -181,9 +181,6 @@
           },
           {
             "env": "VITE_BUILD"
-          },
-          {
-            "env": "VITE_FEEDBACK_RELAY_URL"
           },
           {
             "env": "VITE_WAITLIST_API_URL"

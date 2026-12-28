@@ -9,7 +9,12 @@ import { getProjectSettingsStore } from '@core/features/projects/api/browser/sto
 import type { IssueProviderType } from '@core/primitives/issue-providers/api';
 import { resolveProviderAccount } from '@core/primitives/project-settings/api';
 import { providerAccountHostMatching } from '@core/primitives/project-settings/api/resolve-provider-account';
-import { isProviderUsable, type ProviderContext } from '../../browser/provider-utils';
+
+type ProviderContext = {
+  projectId?: string;
+  repositoryUrl?: string;
+  repositoryProvider?: string;
+};
 
 export interface UseConnectedIssueProvidersResult {
   connectedProviders: IssueProviderType[];
@@ -70,13 +75,8 @@ export function useConnectedIssueProviders(
         : accounts.length > 0 || choice?.kind === 'account';
       return (
         !!integration &&
-        isProviderUsable(
-          {
-            connected,
-            capabilities: integration.issueCapabilities,
-          },
-          context
-        )
+        connected &&
+        (!integration.issueCapabilities.requiresRepositoryUrl || !!context.repositoryUrl)
       );
     },
     [integrationAccounts, integrations, projectChoices, context, repositoryHost, availableSources]

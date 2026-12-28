@@ -2,7 +2,10 @@ import type { CatalogIndex, CatalogSkill } from '@emdash/core/primitives/skills/
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SkillsList } from '@core/features/skills/browser/components/SkillsList';
+import {
+  SkillsList,
+  uninstallConfirmationDescription,
+} from '@core/features/skills/browser/components/SkillsList';
 import type { UseSkillsResult } from '@core/features/skills/browser/components/useSkills';
 import { modalStore } from '@core/primitives/modals/react/modal-store';
 import { ThemeProvider } from '@core/primitives/theme/browser/theme-provider';
@@ -32,6 +35,26 @@ beforeAll(() => {
   ).IS_REACT_ACT_ENVIRONMENT = true;
 });
 
+describe('SkillsList uninstall copy', () => {
+  it('names only Emdash links and preserves user folders in the confirmation', () => {
+    expect(
+      uninstallConfirmationDescription('Test Skill', {
+        ...skill,
+        agentLinks: { linked: ['~/.agents/skills'], skipped: [], failed: [] },
+      })
+    ).toContain('links in ~/.agents/skills');
+    expect(
+      uninstallConfirmationDescription('Test Skill', {
+        ...skill,
+        agentLinks: { linked: [], skipped: [], failed: [] },
+      })
+    ).toContain('Existing user folders are left untouched.');
+    expect(uninstallConfirmationDescription('Test Skill', skill)).toContain(
+      'any links Emdash created for it'
+    );
+  });
+});
+
 describe('SkillsList details modal', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -54,8 +77,6 @@ describe('SkillsList details modal', () => {
       catalog,
       isLoading: false,
       isRefreshing: false,
-      searchQuery: '',
-      filteredSkills: [skill],
       installedSkills: [skill],
       recommendedSkills: [],
       skillShSearchSkills: [],
@@ -78,7 +99,7 @@ describe('SkillsList details modal', () => {
 
     await act(async () => card!.click());
 
-    expect(modalStore.activeModalId).toBe('skillDetailModal');
-    expect(modalStore.activeModalArgs?.skill).toEqual(skill);
+    expect(modalStore.topEntry?.id).toBe('skillDetailModal');
+    expect(modalStore.topEntry?.args.skill).toEqual(skill);
   });
 });

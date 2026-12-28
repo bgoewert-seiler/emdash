@@ -41,10 +41,7 @@ export const FIRST_LOAD_DEADLINE_MS = 10_000;
  */
 export const OPEN_FILE_LINGER_MS = 15_000;
 
-/**
- * Debounce for crash-recovery autosave of dirty buffer text (spec §7),
- * harvested from the Monaco model registry's buffer debounce.
- */
+/** Debounce for crash-recovery autosave of dirty buffer text (spec §7). */
 export const BUFFER_AUTOSAVE_DEBOUNCE_MS = 2_000;
 
 /** How soon a backup lookup that failed (the store was locked) is tried again. */
@@ -102,8 +99,6 @@ const ORPHANED: ContentStatus = { kind: 'orphaned' };
 
 type ContentRemote = RemoteModel<typeof filesWireContract.content>;
 type ContentMember = ReturnType<ContentRemote>;
-type WriteInvocation = Awaited<ReturnType<ContentMember['mutations']['write']>>;
-type WriteFailure = Extract<WriteInvocation['result'], { success: false }>['error'];
 
 type SourceBinding = {
   scope: Scope;
@@ -146,10 +141,10 @@ class OpenFileEntryImpl implements OpenFileEntry {
   diskSource: SourceBinding | null = null;
   readonly gitSources = new Map<string, GitSourceBinding>();
 
-  /** Last content and etag observed from the disk source. */
+  /** Last disk text and its etag, or '' for a successful write with no text snapshot. */
   lastDiskText: string | undefined;
   lastDiskEtag: string | undefined;
-  /** Etag of the disk content the buffer was last synchronized with. */
+  /** Etag of the buffer's base, or '' when a saved version was never observed. */
   baseEtag: string | undefined;
   /** True once the disk content has been readable — gates orphan vs not-found. */
   everReady = false;
@@ -166,6 +161,8 @@ class OpenFileEntryImpl implements OpenFileEntry {
   /** Suppresses buffer change handling while the store itself writes text. */
   applyingStoreEdit = false;
   autosaveTimer: TimerHandle | null = null;
+  /** Settles, never rejecting, when the write in flight has finished. */
+  pendingWrite: Promise<void> | null = null;
 
   constructor(key: ResourceKey, uri: ResourceUri) {
     this.key = key;
@@ -287,9 +284,8 @@ export class OpenFileStore {
     }
 
     let released = false;
-    const publicEntry: OpenFileEntry = entry;
     return {
-      entry: publicEntry,
+      entry,
       release: () => {
         if (released) return;
         released = true;
@@ -337,18 +333,50 @@ export class OpenFileStore {
    * `conflicted` and the caller resolves via `{ overwrite: true }` or
    * {@link reloadFromDisk}. A successful save clears the crash-recovery
    * buffer.
+   *
+   * One write runs per file. A write sent during another would carry the etag
+   * that one is replacing and report a conflict with the app's own save, so a
+   * later save waits and then writes only what is still unsaved.
    */
   async save(
     entry: OpenFileEntry,
     options: { overwrite?: boolean } = {}
   ): Promise<Result<void, SaveFileError>> {
-    const impl = this.entries.get(entry.key);
-    if (!impl || impl !== entry) return err({ type: 'not-open' as const });
+    const current = () => {
+      const impl = this.entries.get(entry.key);
+      return impl === entry ? impl : undefined;
+    };
+    let impl = current();
+    let waited = false;
+    while (impl?.pendingWrite) {
+      await impl.pendingWrite;
+      waited = true;
+      impl = current();
+    }
+    if (!impl) return err({ type: 'not-open' as const });
+    if (waited && !impl.dirty) return ok(undefined);
+
+    const target = impl;
+    const write = this.writeBuffer(target, options).finally(() => {
+      target.pendingWrite = null;
+    });
+    target.pendingWrite = write.then(
+      () => undefined,
+      () => undefined
+    );
+    return write;
+  }
+
+  private async writeBuffer(
+    impl: OpenFileEntryImpl,
+    options: { overwrite?: boolean }
+  ): Promise<Result<void, SaveFileError>> {
     if (impl.readOnly) return err({ type: 'readonly' as const });
     const slot = impl.slots.get(BUFFER_SLOT);
     const handle = slot?.handle;
     const binding = impl.diskSource;
     if (!handle || !binding?.member) return err({ type: 'not-open' as const });
+    if (impl.conflicted && !options.overwrite) return err({ type: 'conflict' as const });
 
     const content = handle.getText();
     const precondition = options.overwrite
@@ -381,20 +409,35 @@ export class OpenFileStore {
           });
           return err({ type: 'conflict' as const });
         }
-        return err({ type: 'write-failed' as const, message: describeWriteError(failure) });
+        return err({ type: 'write-failed' as const, message: JSON.stringify(failure) });
       }
       await invocation.settled;
 
       const latest = binding.member ? snapshot(binding.member.states.content).value : undefined;
-      impl.lastDiskText = content;
-      if (latest?.kind === 'text') impl.lastDiskEtag = latest.etag;
-      impl.baseEtag = impl.lastDiskEtag;
-      runInAction(() => {
-        impl.conflicted = false;
-      });
-      // Clean now: reconcileDirty drops the backup. Edits typed during the write keep the
-      // buffer dirty, and their own debounce writes a fresh backup.
+      if (latest?.kind === 'text') {
+        // The post-write read can already see a replacement. Follow it only if
+        // the user hasn't continued editing the submitted text.
+        impl.lastDiskText = latest.content;
+        impl.lastDiskEtag = latest.etag;
+        if (handle.getText() === content) this.silentSet(impl, handle, latest.content);
+        const conflict = latest.content !== content && handle.getText() !== latest.content;
+        // Neither the old nor the incoming etag identifies the submitted version.
+        // An empty base survives recovery (even if disk returned to its original
+        // bytes) and cannot be used as an etag write precondition.
+        impl.baseEtag = conflict ? '' : latest.etag;
+        runInAction(() => {
+          impl.conflicted = conflict;
+        });
+      } else {
+        // The file may already be gone. Compare further edits with what we saved,
+        // but never authorize another write with the pre-save etag.
+        impl.lastDiskText = content;
+        impl.lastDiskEtag = '';
+        impl.baseEtag = '';
+      }
       this.reconcileDirty(impl);
+      // A flush during the write may already have backed up edits with the old base.
+      if (impl.dirty && !impl.autosaveTimer) this.scheduleBackup(impl);
       this.maybeScheduleBufferEviction(impl);
       const decoded = decodeResourceUri(impl.uri);
       if (decoded.success) {
@@ -442,8 +485,12 @@ export class OpenFileStore {
    * renames implicitly — the owner re-keys). Buffer text and dirty state are
    * preserved; the crash-recovery row moves to the new ResourceUri; facet
    * handles and wire subscriptions restart under the new identity.
+   *
+   * A path holds one buffer and one backup. When both files have unsaved text
+   * the entry therefore stays at its old path, backed up there at once, and
+   * this resolves to 'kept-old-path': its tabs must not be retargeted.
    */
-  async rekey(from: HostFileRef, to: HostFileRef): Promise<void> {
+  async rekey(from: HostFileRef, to: HostFileRef): Promise<'kept-old-path' | undefined> {
     const oldKey = resourceKeyFromFileRef(from);
     const entry = this.entries.get(oldKey);
     if (!entry) return;
@@ -454,20 +501,24 @@ export class OpenFileStore {
     const oldUri = entry.uri;
     const bufferSlot = entry.slots.get(BUFFER_SLOT);
     // A buffer renamed again before it reloaded still holds its text in the carried seed.
-    const dirtyText = entry.dirty
-      ? (bufferSlot?.handle?.getText() ?? entry.pendingBufferSeed)
-      : undefined;
-    const movedBase = entry.baseEtag ?? entry.pendingBufferBaseEtag;
+    const unsavedText = () =>
+      entry.dirty ? (bufferSlot?.handle?.getText() ?? entry.pendingBufferSeed) : undefined;
+    const backedUpText = unsavedText();
+    const targetIsUnsaved = () => newKey !== oldKey && this.entries.get(newKey)?.dirty === true;
+    if (backedUpText !== undefined && targetIsUnsaved()) {
+      await this.writeBackupNow(entry);
+      return 'kept-old-path';
+    }
 
     // A rename always completes in the editor; a backup the store refuses stays pending.
     let backupRefused = false;
-    if (dirtyText !== undefined) {
+    if (backedUpText !== undefined) {
       const client = await getEditorClient();
       // The moved text stays recoverable as the new path's backup, even when that path is open
       // (restored on its next open). An open file there with unsaved edits keeps its own backup.
-      const target = newKey !== oldKey ? this.entries.get(newKey) : undefined;
-      if (!target?.dirty) {
-        backupRefused = !(await writeBackupRow(client, newUri, dirtyText, movedBase).then(
+      if (!targetIsUnsaved()) {
+        const base = entry.baseEtag ?? entry.pendingBufferBaseEtag;
+        backupRefused = !(await writeBackupRow(client, newUri, backedUpText, base).then(
           () => true,
           () => false
         ));
@@ -476,6 +527,16 @@ export class OpenFileStore {
     }
     if (this.entries.get(oldKey) !== entry) return;
 
+    // The buffer stays editable during the awaits above, so carry its text as it is now.
+    const dirtyText = unsavedText();
+    const movedBase = entry.baseEtag ?? entry.pendingBufferBaseEtag;
+    const editedMeanwhile = dirtyText !== backedUpText;
+    if (dirtyText !== undefined && targetIsUnsaved()) {
+      // The open file was edited during the awaits above, which cleared this entry's backup.
+      await this.writeBackupNow(entry);
+      return 'kept-old-path';
+    }
+
     this.entries.delete(oldKey);
     if (newKey !== oldKey && this.entries.has(newKey)) {
       // The target identity is already open; the moved entry cannot merge into
@@ -483,6 +544,9 @@ export class OpenFileStore {
       for (const slotKey of [...entry.slots.keys()]) this.teardownSlot(entry, slotKey);
       // A known limit: with the store locked, the moved text has nowhere to stay.
       if (backupRefused) log.warn('Backup store locked; text renamed onto an open file is lost');
+      else if (editedMeanwhile && !this.entries.get(newKey)?.dirty) {
+        void replaceBackupRow(newUri, dirtyText, movedBase);
+      }
       return;
     }
     this.entries.set(newKey, entry);
@@ -498,7 +562,8 @@ export class OpenFileStore {
     entry.pendingBufferBaseEtag = dirtyText === undefined ? undefined : movedBase;
     entry.autosaveTimer?.dispose();
     entry.autosaveTimer = null;
-    if (backupRefused) this.scheduleBackup(entry);
+    if (dirtyText !== undefined && (backupRefused || editedMeanwhile)) this.scheduleBackup(entry);
+    else if (editedMeanwhile) void replaceBackupRow(newUri, undefined, undefined);
     entry.lastDiskText = undefined;
     entry.lastDiskEtag = undefined;
     entry.baseEtag = undefined;
@@ -757,6 +822,15 @@ export class OpenFileStore {
   private applyDiskContent(entry: OpenFileEntryImpl, content: FileContentModel): void {
     switch (content.kind) {
       case 'text': {
+        // A restored copy of the submitted text supplies the missing base even
+        // when the buffer already has more edits.
+        if (entry.lastDiskEtag === '' && entry.lastDiskText === content.content) {
+          entry.baseEtag = content.etag;
+          runInAction(() => {
+            entry.conflicted = false;
+          });
+          if (entry.dirty && !entry.autosaveTimer) this.scheduleBackup(entry);
+        }
         entry.lastDiskText = content.content;
         entry.lastDiskEtag = content.etag;
         entry.everReady = true;
@@ -829,8 +903,7 @@ export class OpenFileStore {
   /**
    * Applies the current disk text to the handles: the mirror always follows;
    * the buffer follows when clean (or already matching) and flags a conflict
-   * when dirty against a changed base etag — the policy harvested from the
-   * Monaco model registry's disk-update reconciliation.
+   * when dirty against a changed base etag.
    */
   private applyDiskText(entry: OpenFileEntryImpl): void {
     const text = entry.lastDiskText;
@@ -856,6 +929,11 @@ export class OpenFileStore {
     } else if (entry.baseEtag !== entry.lastDiskEtag) {
       runInAction(() => {
         entry.conflicted = true;
+      });
+    } else if (entry.baseEtag) {
+      // The version these edits started from is on disk again, for example after a failed read.
+      runInAction(() => {
+        entry.conflicted = false;
       });
     }
   }
@@ -974,15 +1052,20 @@ export class OpenFileStore {
     try {
       if (!(await (await getEditorClient()).retryFailedClears())) return { written, refused: true };
       for (const entry of [...this.entries.values()].filter((e) => e.autosaveTimer)) {
-        entry.autosaveTimer?.dispose();
-        entry.autosaveTimer = null;
-        if (!(await this.writeBackup(entry))) return { written, refused: true };
+        if (!(await this.writeBackupNow(entry))) return { written, refused: true };
         written += 1;
       }
       return { written, refused: false };
     } catch {
       return { written, refused: true };
     }
+  }
+
+  /** Writes the backup without waiting for its delay; one the store refuses stays pending. */
+  private writeBackupNow(entry: OpenFileEntryImpl): Promise<boolean> {
+    entry.autosaveTimer?.dispose();
+    entry.autosaveTimer = null;
+    return this.writeBackup(entry);
   }
 
   private async writeBackup(entry: OpenFileEntryImpl): Promise<boolean> {
@@ -1203,15 +1286,6 @@ export class OpenFileStore {
   }
 }
 
-function describeWriteError(failure: WriteFailure): string {
-  return JSON.stringify(failure);
-}
-
-/**
- * The app-global instance (spec §4): one per app, never per workspace, so the
- * same file opened from two workspaces — or from outside any workspace —
- * shares one entry. File tabs acquire buffer+disk facets from it on mount.
- */
 /** Stores `content` as the backup, or removes the backup when it is over the size cap. */
 function writeBackupRow(
   client: Awaited<ReturnType<typeof getEditorClient>>,
@@ -1224,6 +1298,22 @@ function writeBackupRow(
     : client.clearBuffer({ uri });
 }
 
+/** Makes the backup at `uri` match `content`, removing it when nothing is unsaved. */
+async function replaceBackupRow(
+  uri: ResourceUri,
+  content: string | undefined,
+  baseEtag: string | undefined
+): Promise<void> {
+  try {
+    const client = await getEditorClient();
+    if (content === undefined) await client.clearBuffer({ uri });
+    else await writeBackupRow(client, uri, content, baseEtag);
+  } catch (error) {
+    log.warn('Failed to update the backup of a renamed file', error);
+  }
+}
+
+/** One per app, never per workspace, so a file opened from two workspaces shares one entry. */
 export const openFileStore = new OpenFileStore();
 
 /** Writes pending backups as soon as the window loses focus or is hidden; returns a disposer. */

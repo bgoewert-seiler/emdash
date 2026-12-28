@@ -1,5 +1,6 @@
 import type { ChatContext, ChatImageAttachment, ChatState, ChatView } from '@emdash/chat-ui';
 import {
+  appendReturnedPrompts,
   sessionNotFoundErrorSchema,
   type AcpSessionStartMode,
   type PromptAttachment,
@@ -53,13 +54,11 @@ import {
   asValueSource,
 } from './acp-live-session';
 import { bindSessionTerminalOutputs } from './acp-terminal-output-binding';
+import { ClosedQueue } from './closed-queue';
 import { watchReturnedPrompts } from './returned-prompts-handback';
 
 export interface AgentAffordances {
   isWorking: boolean;
-  isBusy: boolean;
-  isResuming: boolean;
-  hasPendingPermission: boolean;
   canSubmit: boolean;
   canCancel: boolean;
 }
@@ -97,6 +96,22 @@ export type AcpLoadError =
   | { kind: 'history_unavailable'; message: string }
   | { kind: 'generic'; message: string };
 
+/** A prompt whose send got no reply, so it may or may not have reached the agent. */
+type UnconfirmedPrompt = {
+  id: string;
+  text: string;
+  attachments: AcpPromptAttachment[];
+  /** Messages with this text in the transcript that cannot be this prompt. */
+  sameTextBefore: number;
+  /** Prompt ids in the transcript when it was sent. */
+  idsBefore: ReadonlySet<string | undefined>;
+  /** The session was reattached since the send, so its queue and history show what arrived. */
+  reattached: boolean;
+};
+
+/** The open chat of each conversation. */
+const openStores = new Map<string, AcpChatStore>();
+
 export class AcpChatStore {
   readonly chatContext: ChatContext;
   readonly chatState: ChatState;
@@ -111,8 +126,14 @@ export class AcpChatStore {
   get draftText(): string {
     return this._draftText.get();
   }
+  get draftExceedsSaveLimit(): boolean {
+    return this._uncutDraft.text.length > ACP_DRAFT_MAX_LENGTH;
+  }
   draftAttachments: AcpPromptAttachment[] = [];
-  unconfirmedPromptIds: string[] = [];
+  private _unconfirmedPrompts = observable.box<readonly UnconfirmedPrompt[]>([], { deep: false });
+  get unconfirmedPromptIds(): string[] {
+    return this._unconfirmedPrompts.get().map(({ id }) => id);
+  }
   queuedPromptEdit: ComposerQueuedPromptEdit | null = null;
   queuedPromptEditFailed = false;
   savingQueuedPromptEdit = false;
@@ -140,6 +161,7 @@ export class AcpChatStore {
   private _attachmentRecovery: Scope | null = null;
   private _attachedHostGeneration: number | undefined;
   private _bootstrapFailed = false;
+  private _returnEdit?: { id: string; text: string };
 
   constructor(
     readonly conversationId: string,
@@ -147,7 +169,13 @@ export class AcpChatStore {
     readonly taskId: string,
     readonly hostAccess?: ProjectHostAccess
   ) {
-    const conversation = conversationRegistry.get(taskId)?.conversations.get(conversationId)?.data;
+    openStores.set(conversationId, this);
+    const manager = conversationRegistry.get(taskId);
+    const conversation = manager?.conversations.get(conversationId)?.data;
+    const handoff = manager?.pendingAcpReturns?.get(conversationId);
+    handoff?.dispose?.();
+    manager?.pendingAcpReturns?.delete(conversationId);
+    this._returnEdit = handoff?.edit;
     this.historyKnown = conversation !== undefined && !conversation.sessionId;
     this.chatContext = getSharedChatContext();
     this._scope = createScope({ label: `acp-chat:${conversationId}` });
@@ -165,8 +193,9 @@ export class AcpChatStore {
       loadError: observable,
       messageCount: observable,
       draftText: computed,
+      draftExceedsSaveLimit: computed,
       draftAttachments: observable.shallow,
-      unconfirmedPromptIds: observable.shallow,
+      unconfirmedPromptIds: computed,
       commands: computed,
       mcpServers: computed,
       permissionQueue: computed,
@@ -174,7 +203,6 @@ export class AcpChatStore {
       queuedPromptEdit: observable.ref,
       queuedPromptEditFailed: observable,
       savingQueuedPromptEdit: observable,
-      usage: computed,
       affordances: computed,
       isEmpty: computed,
       submitPrompt: action,
@@ -215,7 +243,7 @@ export class AcpChatStore {
         if (state?.kind === 'ready') {
           const changed = state.hostGeneration !== this._attachedHostGeneration;
           const session = this.session;
-          if (session && (changed || !session.usable)) {
+          if (session && (changed || !session.usable || this.unconfirmedPromptIds.length > 0)) {
             this._recoverAttachment(session, state.hostGeneration);
           }
         } else {
@@ -235,32 +263,40 @@ export class AcpChatStore {
         }
       }
     );
-    const draftValue = () => ({
-      version: '1' as const,
-      text: this.draftText.slice(0, ACP_DRAFT_MAX_LENGTH),
-      attachments: this.draftAttachments.map(({ ref }) => ({
-        id: ref.id,
-        mimeType: ref.mimeType,
-        name: ref.name,
-      })),
-    });
+    const draftValue = () => cutDraft(this._uncutDraft);
+    const restore = (stored: AcpDraftState) =>
+      runInAction(() => {
+        this.composerModel.setText(stored.text);
+        this.draftAttachments = stored.attachments.map((attachment) => ({
+          ref: { type: 'attachment', ...attachment },
+        }));
+      });
+    // If a write is posted, expose the prior text for immediate typing. Once removal
+    // starts we need the complete draft as some returns may already be gone.
+    const seed = handoff?.seed;
+    if (seed) restore(seed);
     this._draftHandle.autoPersist(draftValue, this._scope);
-    void this._draftSpace.ready.then(
+    const ready = seed
+      ? Promise.all([this._draftSpace.ready, handoff?.pending])
+      : this._draftSpace.ready;
+    void ready.then(
       () => {
-        runInAction(() => {
-          if (this._disposed || this.draftText !== '' || this.draftAttachments.length > 0) return;
-          const stored = this._draftHandle.value;
-          this.composerModel.setText(stored.text);
-          this.draftAttachments = stored.attachments.map((attachment) => ({
-            ref: { type: 'attachment', ...attachment },
-          }));
-        });
+        if (
+          !seed &&
+          !this._disposed &&
+          this.draftText === '' &&
+          !this.draftAttachments.length &&
+          !this.unconfirmedPromptIds.length
+        ) {
+          restore(this._draftHandle.value);
+        }
         void this._rehydrateDraftAttachmentPreviews();
         if (this._disposed) return;
         this._scope.add(
           watchReturnedPrompts(() => this.session?.sessionState.current().returnedPrompts, {
             conversationId: this.conversationId,
             composer: this.composerModel,
+            restoredIds: handoff?.restoredIds,
             draftText: this._draftText,
             clearPendingIfReturned: (prompts) => {
               const pending = this.chatState.session.state.pendingPrompt;
@@ -272,7 +308,7 @@ export class AcpChatStore {
             queuedEdit: {
               read: () => {
                 const edit = this.queuedPromptEdit;
-                return edit ? { id: edit.prompt.id, text: edit.text } : null;
+                return edit ? { id: edit.prompt.id, text: edit.text } : (this._returnEdit ?? null);
               },
               clear: () => this.setQueuedPromptEdit(null),
             },
@@ -280,6 +316,7 @@ export class AcpChatStore {
             addAttachments: (added) => this.addDraftAttachments(added.map((ref) => ({ ref }))),
             draft: this._draftHandle,
             draftValue,
+            draftExceedsSaveLimit: () => this.draftExceedsSaveLimit,
             session: () => (this._disposed ? null : this.session),
             toast: { info: toast.info, error: (title, error) => this._toastError(title, error) },
           })
@@ -322,23 +359,11 @@ export class AcpChatStore {
     }));
   }
 
-  get usage(): {
-    contextUsed: number;
-    contextSize: number;
-    cost?: { amount: number; currency: string } | null;
-  } | null {
-    return this.session?.usage.current() ?? null;
-  }
-
   get affordances(): AgentAffordances {
     const state = this.session?.sessionState.current();
     const liveActionsEnabled = this.liveActionsEnabled;
-    const isResuming = state?.lifecycle === 'starting' || state?.lifecycle === 'replaying';
     return {
       isWorking: state?.isGenerating ?? false,
-      isBusy: state?.isGenerating ?? false,
-      isResuming,
-      hasPendingPermission: (state?.pendingPermissions.length ?? 0) > 0,
       canSubmit:
         liveActionsEnabled &&
         this.loadError?.kind !== 'session_not_found' &&
@@ -457,7 +482,6 @@ export class AcpChatStore {
       this.loadError?.kind === 'session_not_found'
     )
       return;
-    const promptAttachments = attachments.map((attachment) => attachment.ref);
     const submissionSequence = ++this._submissionSequence;
     const promptId = crypto.randomUUID();
     let optimisticId: string | undefined;
@@ -476,7 +500,7 @@ export class AcpChatStore {
       this.chatState.scroll.set(pinMode);
     }
 
-    void this._submitPrompt(promptId, text, promptAttachments, hiddenContext).then((outcome) => {
+    void this._submitPrompt(promptId, text, attachments, hiddenContext).then((outcome) => {
       if (outcome === 'accepted') onAccepted?.();
       if (outcome !== 'rejected') return;
       runInAction(() => {
@@ -573,11 +597,18 @@ export class AcpChatStore {
     if (!this.liveActionsEnabled) return;
     const request = this.permissionQueue[0];
     if (!request) return;
-    void this.session?.resolvePermission(request.requestId, optionId);
+    const title = 'Failed to answer the permission request';
+    void this.session
+      ?.resolvePermission(request.requestId, optionId)
+      .then((result) => {
+        if (!result.success) this._toastError(title, result.error);
+      })
+      .catch((error: unknown) => this._toastError(title, error));
   }
 
   setQueuedPromptEdit(edit: ComposerQueuedPromptEdit | null): void {
     if (edit && this.savingQueuedPromptEdit) return;
+    this._returnEdit = undefined;
     this.queuedPromptEdit = edit;
     this.queuedPromptEditFailed = false;
   }
@@ -657,8 +688,61 @@ export class AcpChatStore {
     void this._exportTranscript(kind);
   }
 
+  /**
+   * The draft to save: the composer, then the prompts not known to have arrived. The composer does
+   * not show those yet, but closing the chat or quitting must not lose them.
+   */
+  private get _uncutDraft(): AcpDraftState {
+    const composer: AcpDraftState = {
+      version: '1',
+      text: this.draftText,
+      attachments: this.draftAttachments.map(toDraftAttachment),
+    };
+    return withPrompts(composer, this._unconfirmedPrompts.get());
+  }
+
+  rememberQueuedPrompts(): void {
+    const state = this.session?.sessionState.current();
+    if (!state || state.returnedPrompts?.length || !this._draftSpace.isHydrated) return;
+    const manager = conversationRegistry.get(this.taskId);
+    const member = manager?.conversations.get(this.conversationId)?.data;
+    const generation = manager?.localAcpGeneration;
+    if (
+      !manager ||
+      !member ||
+      member.taskId !== this.taskId ||
+      member.projectId !== this.projectId ||
+      generation === undefined ||
+      this._attachedHostGeneration !== generation ||
+      manager.hostAccess !== this.hostAccess
+    )
+      return;
+    // A reset can remove the saved row while the closing editor still shows it.
+    if (!this._draftHandle.hasStoredValue && (this.draftText || this.draftAttachments.length))
+      return;
+    const ids = new Set(state.queuedPrompts.map((p) => p.id));
+    // The head can already be in flight at expiry. Keep only its ID from the same
+    // snapshot. Core still decides whether that prompt was actually refused.
+    const last = state.transcript?.activeTurn?.items.at(-1);
+    if (last?.kind === 'message' && last.role === 'user' && last.promptId) ids.add(last.promptId);
+    if (!ids.size) return;
+    const edit = this.queuedPromptEdit;
+    const previous = manager.pendingAcpReturns.get(this.conversationId);
+    previous?.dispose?.();
+    manager.pendingAcpReturns.set(
+      this.conversationId,
+      new ClosedQueue(
+        ids,
+        generation,
+        this._draftHandle.hasStoredValue ? this._uncutDraft : null,
+        edit && ids.has(edit.prompt.id) ? { id: edit.prompt.id, text: edit.text } : undefined
+      )
+    );
+  }
+
   dispose(): void {
     this._disposed = true;
+    if (openStores.get(this.conversationId) === this) openStores.delete(this.conversationId);
     this._disposeHostReaction();
     unregisterConversationCommands(this.conversationId, this._commandNames);
     this._unsubs.splice(0).forEach((unsub) => unsub());
@@ -687,6 +771,8 @@ export class AcpChatStore {
     }
     const providerId = conversationRegistry.get(this.taskId)?.conversations.get(this.conversationId)
       ?.data.providerId;
+    // Read before attaching: if the host changes meanwhile, the session belongs to the older one.
+    const host = this.hostAccess?.state;
     let clientSession: AcpLiveSession | null = null;
     try {
       const attachedSession = await AcpLiveSession.create(this.conversationId);
@@ -699,6 +785,17 @@ export class AcpChatStore {
       runInAction(() => {
         this.session?.dispose();
         this.session = attachedSession;
+        if (host?.kind === 'ready') this._attachedHostGeneration = host.hostGeneration;
+        this._markUnconfirmedReattached();
+        const edit = this._returnEdit;
+        if (edit) {
+          const prompt = this.queuedPrompts.find((p) => p.id === edit.id);
+          if (prompt) this.setQueuedPromptEdit({ prompt, text: edit.text });
+          else if (
+            !attachedSession.sessionState.current().returnedPrompts?.some((p) => p.id === edit.id)
+          )
+            this._returnEdit = undefined;
+        }
         this._subscribeLiveSession(attachedSession);
       });
 
@@ -728,7 +825,12 @@ export class AcpChatStore {
         this._bootstrapFailed = false;
         this._syncMessageCount();
       });
-      if (this._historyRefreshRequested || this.chatState.transcript.needsHistory)
+      // The refresh also settles prompts whose delivery is unknown.
+      if (
+        this._historyRefreshRequested ||
+        this.chatState.transcript.needsHistory ||
+        this.unconfirmedPromptIds.length > 0
+      )
         this._requestHistoryRefresh();
       void this._rehydrateDraftAttachmentPreviews();
     } catch (error) {
@@ -790,6 +892,7 @@ export class AcpChatStore {
               if (scope.signal.aborted || this.session !== session) return;
               runInAction(() => {
                 this.loadError = null;
+                this._markUnconfirmedReattached();
                 this._requestHistoryRefresh();
               });
             }
@@ -800,7 +903,11 @@ export class AcpChatStore {
             runInAction(() => {
               this.loadError = loadError;
             });
-            if (error instanceof AcpStartError) return;
+            if (error instanceof AcpStartError) {
+              // Recovery replaced the first load, which can no longer end it itself.
+              if (this._bootstrapped && this.historyLoading) this._failBootstrap(loadError);
+              return;
+            }
           }
           await systemClock.sleep(Math.min(1_000 * 2 ** attempt++, 15_000), {
             signal: scope.signal,
@@ -839,7 +946,7 @@ export class AcpChatStore {
   private async _submitPrompt(
     promptId: string,
     text: string,
-    attachments: StoredPromptAttachment[],
+    attachments: AcpPromptAttachment[],
     hiddenContext?: string | Promise<string | undefined>
   ): Promise<'accepted' | 'rejected' | 'unknown'> {
     if (this.hostAccess?.liveAction.kind === 'disabled') return 'rejected';
@@ -849,6 +956,9 @@ export class AcpChatStore {
       return 'rejected';
     }
 
+    const messagesBefore = this._userMessages();
+    const sameTextBefore = messagesBefore.filter((message) => hasText(message, text)).length;
+    const idsBefore = new Set(messagesBefore.map((message) => message.promptId));
     let resolvedHiddenContext: string | undefined;
     try {
       resolvedHiddenContext = await hiddenContext;
@@ -864,7 +974,7 @@ export class AcpChatStore {
         {
           text,
           ...(resolvedHiddenContext ? { hiddenContext: resolvedHiddenContext } : {}),
-          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(attachments.length > 0 ? { attachments: attachments.map(({ ref }) => ref) } : {}),
         },
         undefined,
         promptId
@@ -882,15 +992,37 @@ export class AcpChatStore {
       return 'accepted';
     } catch (error) {
       if (error instanceof AcpPromptDeliveryUnknownError) {
-        if (this._disposed) return 'unknown';
-        runInAction(() => {
-          this.unconfirmedPromptIds = [...this.unconfirmedPromptIds, error.promptId];
-          this._syncMessageCount();
-        });
+        const prompt: UnconfirmedPrompt = {
+          id: error.promptId,
+          text,
+          attachments,
+          sameTextBefore,
+          idsBefore,
+          reattached: false,
+        };
+        // Closed during the send: hand it to the reopened chat, or else to the saved draft.
+        const store = this._disposed ? openStores.get(this.conversationId) : this;
+        if (store) store._trackUnconfirmed(prompt);
+        else void addToSavedDraft(this.conversationId, prompt);
         return 'unknown';
       }
       this._toastError('Failed to send message', error);
       return 'rejected';
+    }
+  }
+
+  private _trackUnconfirmed(prompt: UnconfirmedPrompt): void {
+    runInAction(() => {
+      this._unconfirmedPrompts.set([...this._unconfirmedPrompts.get(), prompt]);
+      this._syncMessageCount();
+    });
+    // Reattach to learn whether it arrived. While the host is away, its return does this.
+    const host = this.hostAccess?.state;
+    if (this.unconfirmedPromptIds.length > 0 && this.session && host?.kind !== 'degraded') {
+      this._recoverAttachment(
+        this.session,
+        host?.kind === 'ready' ? host.hostGeneration : undefined
+      );
     }
   }
 
@@ -1112,7 +1244,8 @@ export class AcpChatStore {
         if (before !== undefined && cursor >= before) return false;
         before = cursor;
       } while (!this._disposed);
-      return !transcript.needsHistory;
+      if (transcript.needsHistory) return false;
+      return await this._restoreLostPrompts(session, epoch);
     } catch (error) {
       if (this._disposed || this.session !== session || this._historyEpoch !== epoch) return true;
       log.warn('Failed to refresh ACP history', {
@@ -1132,17 +1265,32 @@ export class AcpChatStore {
 
   private _syncMessageCount(): void {
     const state = this.chatState.transcript.state;
-    if (this.unconfirmedPromptIds.length > 0 && this.session) {
-      const accepted = new Set(
-        this.session.sessionState.current().queuedPrompts.map((prompt) => prompt.id)
-      );
-      const active = state.activeTurnSnapshot;
-      for (const turn of [...state.displayTurns, ...(active ? [active] : [])]) {
-        for (const item of turn.items) {
-          if (item.kind === 'message' && item.promptId) accepted.add(item.promptId);
-        }
+    const unconfirmed = this._unconfirmedPrompts.get();
+    if (unconfirmed.length > 0 && this.session) {
+      const { queuedPrompts, returnedPrompts = [] } = this.session.sessionState.current();
+      const messages = this._userMessages();
+      const accepted = new Set([
+        ...[...queuedPrompts, ...returnedPrompts].map((prompt) => prompt.id),
+        ...messages.map((message) => message.promptId),
+      ]);
+      // A transcript the provider replayed has no prompt ids: there, one more message with the
+      // same text is the prompt. Each such message stands for one prompt only.
+      const matched: UnconfirmedPrompt[] = [];
+      const remaining: UnconfirmedPrompt[] = [];
+      for (const prompt of unconfirmed) {
+        if (accepted.has(prompt.id)) continue;
+        const sameTextBefore =
+          prompt.sameTextBefore + matched.filter((other) => hasText(other, prompt.text)).length;
+        const sameText = messages.filter(
+          (message) =>
+            hasText(message, prompt.text) &&
+            // A new message with an id is known to be another prompt.
+            (!message.promptId || prompt.idsBefore.has(message.promptId))
+        ).length;
+        if (sameText > sameTextBefore) matched.push(prompt);
+        else remaining.push({ ...prompt, sameTextBefore });
       }
-      this.unconfirmedPromptIds = this.unconfirmedPromptIds.filter((id) => !accepted.has(id));
+      if (remaining.length < unconfirmed.length) this._unconfirmedPrompts.set(remaining);
     }
     const committedCount = state.displayTurns.reduce((count, turn) => count + turn.items.length, 0);
     const activeCount = state.activeTurnSnapshot?.items.length ?? 0;
@@ -1150,17 +1298,113 @@ export class AcpChatStore {
     this.messageCount = committedCount + activeCount + pendingPromptCount;
   }
 
+  private _userMessages(): Array<{ text: string; promptId?: string }> {
+    const { displayTurns, activeTurnSnapshot } = this.chatState.transcript.state;
+    return [...displayTurns, ...(activeTurnSnapshot ? [activeTurnSnapshot] : [])].flatMap((turn) =>
+      turn.items.flatMap((item) => (item.kind === 'message' && item.role === 'user' ? [item] : []))
+    );
+  }
+
+  private _markUnconfirmedReattached(): void {
+    const unconfirmed = this._unconfirmedPrompts.get();
+    if (unconfirmed.length === 0) return;
+    this._unconfirmedPrompts.set(unconfirmed.map((prompt) => ({ ...prompt, reattached: true })));
+  }
+
   /**
-   * Queued prompts the agent exited without getting come back into the composer, after what is
-   * there. Once the draft is saved they are removed from the runtime, which holds them only in
-   * memory. A text already in the draft is not added again (a reload between the two steps).
+   * Call with history just loaded. Prompts still unconfirmed after a reattach go back into the
+   * composer, after what is there. The host may have accepted one since it answered the history
+   * read, so its state is read again first, with nothing awaited between that check and restoring.
+   * Returns false if history moved on meanwhile and must be loaded again.
    */
+  private async _restoreLostPrompts(session: AcpLiveSession, epoch: number): Promise<boolean> {
+    if (!this._unconfirmedPrompts.get().some((prompt) => prompt.reattached)) return true;
+    await session.refreshState();
+    if (this._disposed || this.session !== session || this._historyEpoch !== epoch) return true;
+    if (this._historyRefreshRequested || this.chatState.transcript.needsHistory) return false;
+    runInAction(() => {
+      this._syncMessageCount();
+      this._returnLostPrompts();
+    });
+    return true;
+  }
+
+  private _returnLostPrompts(): void {
+    const unconfirmed = this._unconfirmedPrompts.get();
+    const lost = unconfirmed.filter((prompt) => prompt.reattached);
+    if (lost.length === 0) return;
+    this._unconfirmedPrompts.set(unconfirmed.filter((prompt) => !prompt.reattached));
+    const text = appendPrompts(this.draftText, lost);
+    if (text !== this.draftText) this.composerModel.setText(text);
+    this.addDraftAttachments(lost.flatMap((prompt) => prompt.attachments));
+    const pending = this.chatState.session.state.pendingPrompt;
+    if (pending && lost.some(({ id }) => id === pending.id)) {
+      this.chatState.session.setPendingPrompt(null);
+      this._syncMessageCount();
+    }
+    const single = lost.length === 1;
+    toast.info(`Your ${single ? 'message was' : 'messages were'} not delivered`, {
+      description: `${single ? 'It is' : 'They are'} back in the message box.`,
+    });
+  }
+
   private _toastError(title: string, error: unknown): void {
     // Wire errors (e.g. a failed restore when sending) are plain objects with a message.
     const message =
       error && typeof error === 'object' && 'message' in error ? error.message : undefined;
     toast.error(title, { description: typeof message === 'string' ? message : undefined });
   }
+}
+
+function toDraftAttachment({ ref }: AcpPromptAttachment): AcpDraftState['attachments'][number] {
+  return { id: ref.id, mimeType: ref.mimeType, name: ref.name };
+}
+
+function appendPrompts(text: string, prompts: readonly UnconfirmedPrompt[]): string {
+  return appendReturnedPrompts(
+    { text, attachmentIds: [] },
+    prompts.map((prompt) => ({ id: prompt.id, text: prompt.text, createdAt: 0, updatedAt: 0 }))
+  ).text;
+}
+
+function withPrompts(draft: AcpDraftState, prompts: readonly UnconfirmedPrompt[]): AcpDraftState {
+  if (prompts.length === 0) return draft;
+  const attachments = new Map(
+    [...draft.attachments, ...prompts.flatMap((p) => p.attachments.map(toDraftAttachment))].map(
+      (attachment) => [attachment.id, attachment]
+    )
+  );
+  return {
+    ...draft,
+    text: appendPrompts(draft.text, prompts),
+    attachments: [...attachments.values()],
+  };
+}
+
+function cutDraft(draft: AcpDraftState): AcpDraftState {
+  return { ...draft, text: draft.text.slice(0, ACP_DRAFT_MAX_LENGTH) };
+}
+
+async function addToSavedDraft(conversationId: string, prompt: UnconfirmedPrompt): Promise<void> {
+  const client = getMementoClient();
+  try {
+    const draft = client.createPersistentHandle(
+      conversationSubject({ conversationId }),
+      acpDraftMemento
+    );
+    try {
+      await draft.ready;
+      draft.update(cutDraft(withPrompts(draft.value, [prompt])));
+    } finally {
+      await draft.dispose();
+    }
+  } catch (error) {
+    client.reportError(error);
+  }
+}
+
+function hasText(message: { text: string }, text: string): boolean {
+  return message.text.trim() === text.trim();
 }
 
 function isUnsupportedQueueAction(error: unknown): error is WireError {

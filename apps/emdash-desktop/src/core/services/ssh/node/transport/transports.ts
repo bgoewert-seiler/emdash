@@ -2,8 +2,11 @@ import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { Duplex, type Readable, type Writable } from 'node:stream';
 import {
   ProcessTreeTerminator,
+  isFullyQualifiedWindowsPath,
+  withWindowsSafeExeSearchEnv,
   type ProcessTreeTerminatorOptions,
 } from '@emdash/core/primitives/exec/node';
+import { getWindowsEnvValue, resolveWindowsSshExecutable } from '../config/resolve-ssh-config';
 
 type SshChild = ChildProcessByStdio<Writable, Readable, Readable>;
 
@@ -24,8 +27,23 @@ export interface TransportResult {
 export type SpawnProcess = (
   command: string,
   args: string[],
-  options: { shell?: boolean; stdio: ['pipe', 'pipe', 'pipe']; windowsHide: boolean }
+  options: {
+    shell?: boolean;
+    stdio: ['pipe', 'pipe', 'pipe'];
+    windowsHide: boolean;
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+  }
 ) => SshChild;
+
+function windowsSpawnOptions(): { cwd?: string; env?: NodeJS.ProcessEnv } {
+  if (process.platform !== 'win32') return {};
+  const root = getWindowsEnvValue(process.env, 'SystemRoot');
+  return {
+    cwd: root && isFullyQualifiedWindowsPath(root) ? root : 'C:\\Windows',
+    env: withWindowsSafeExeSearchEnv(process.env, 'win32'),
+  };
+}
 
 type TerminableProcess = {
   pid?: number;
@@ -211,7 +229,9 @@ export function buildProxyJumpArgs(jumpSpec: string, destHost: string, destPort:
   if (last.port !== undefined) {
     args.push('-p', String(last.port));
   }
-  args.push('-W', `${destHost}:${destPort}`);
+  const targetHost =
+    destHost.includes(':') && !destHost.startsWith('[') ? `[${destHost}]` : destHost;
+  args.push('-W', `${targetHost}:${destPort}`);
   args.push(last.user ? `${last.user}@${last.host}` : last.host);
   return args;
 }
@@ -303,7 +323,15 @@ export function spawnProxyJump(
 ): TransportResult {
   const args = buildProxyJumpArgs(jumpSpec, destHost, destPort);
   return createTransport(
-    spawnProcess('ssh', args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    spawnProcess(
+      process.platform === 'win32' ? resolveWindowsSshExecutable(process.env) : 'ssh',
+      args,
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...windowsSpawnOptions(),
+      }
+    )
   );
 }
 
@@ -322,6 +350,11 @@ export function spawnProxyCommandWithShell(
 ): TransportResult {
   const expanded = expandProxyCommandTokens(command, tokens);
   return createTransport(
-    spawnProcess(expanded, [], { shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    spawnProcess(expanded, [], {
+      shell: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      ...windowsSpawnOptions(),
+    })
   );
 }

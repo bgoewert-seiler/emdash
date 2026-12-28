@@ -1,10 +1,6 @@
 import { defineVersionedSchema } from '@emdash/core/primitives/versioned-schema/api';
 import z from 'zod';
 
-// ---------------------------------------------------------------------------
-// v0 schema — unversioned legacy format stored in tasks.linked_issue
-// ---------------------------------------------------------------------------
-
 export const issueProviderIdSchema = z.enum([
   'github',
   'linear',
@@ -53,10 +49,6 @@ const v0Schema = z.object({
   sourceBranch: sourceBranchSchema.optional(),
 });
 
-// ---------------------------------------------------------------------------
-// Versioned schema
-// ---------------------------------------------------------------------------
-
 /**
  * Versioned schema for a linked issue stored in `tasks.linked_issue`.
  *
@@ -65,14 +57,6 @@ const v0Schema = z.object({
  */
 export const linkedIssue = defineVersionedSchema().unversioned(v0Schema).build();
 
-// ---------------------------------------------------------------------------
-// Exports
-// ---------------------------------------------------------------------------
-
-/** The Zod schema for the latest linked issue shape. */
-export const linkedIssueSchema = linkedIssue.schema;
-
-/** The TypeScript type for a linked issue. */
 export type LinkedIssue = typeof linkedIssue.Type;
 
 /**

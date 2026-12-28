@@ -1,5 +1,5 @@
 import { AgentStatus, ListPopoverCard } from '@emdash/ui/react/components';
-import { createListView, defineSelection, ListView } from '@emdash/ui/react/patterns';
+import { createListView, ListView } from '@emdash/ui/react/patterns';
 import {
   Button,
   Checkbox,
@@ -30,6 +30,7 @@ import { closeSubagentTabsIn } from '@core/features/conversations/browser/acp/ac
 import { ConversationAgentIcon } from '@core/features/conversations/browser/conversation-agent-icon';
 import { ConversationSelectionControl } from '@core/features/conversations/browser/conversation-selection-control';
 import { deleteConversationBatch } from '@core/features/conversations/browser/delete-conversation-batch';
+import { renameConversationWithFeedback } from '@core/features/conversations/browser/rename-conversation';
 // TODO(conversations-extraction): Pass task scope into the sidebar instead of importing task hooks.
 import { useTaskViewContext } from '@core/features/tasks/contributions/browser/task-view-context';
 import {
@@ -67,7 +68,7 @@ function createConversationListView(conversations: ConversationManagerStore) {
         conversations.isSessionActive(conversation.data.id) ? 'Active' : 'Inactive',
       order: ['Active', 'Inactive'],
     },
-    selection: defineSelection({ kind: 'multi' }),
+    selection: { kind: 'multi' },
   });
 }
 
@@ -131,7 +132,7 @@ const ConversationRow = observer(function ConversationRow({
 
   const handleRenameSubmit = (newTitle: string) => {
     setIsEditing(false);
-    void conversations.renameConversation(conversationId, newTitle);
+    renameConversationWithFeedback(conversations, conversationId, newTitle);
   };
 
   const closeConversationTab = () => {

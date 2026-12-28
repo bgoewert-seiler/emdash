@@ -1,10 +1,15 @@
 import type { Lease, Result, Serializable } from '@emdash/shared';
 import { ok, toSerializedError } from '@emdash/shared';
 import { createLifecycleCell, type LifecycleCell, type Scope } from '@emdash/shared/concurrency';
-import { runWithTimeout, type Clock } from '@emdash/shared/scheduling';
+import {
+  runWithTimeout,
+  systemClock,
+  type Clock,
+  type RunWithTimeoutOptions,
+} from '@emdash/shared/scheduling';
 import { acpErr, type AcpSessionStartMode, type QueuedPrompt } from '#runtimes/acp/api';
 import type { AgentTerminalManager } from '#runtimes/acp/node/agent-ports/terminal-manager';
-import type { SessionConfigCatalog } from '#runtimes/acp/node/session/cell';
+import { OPTION_TIMEOUT_MS, type SessionConfigCatalog } from '#runtimes/acp/node/session/cell';
 import {
   closedSessionState,
   emptyRetainedPresentation,
@@ -18,8 +23,11 @@ import {
 import type { SessionIntentUpdate } from '#services/session-lifecycle/api';
 import { acpConnectionCacheKey } from '../connection/source';
 import type { ActivationStartError, SessionRecord } from './conversation-types';
+import { persistedHeldPrompts } from './session-intent-schemas';
 import type { SessionsListProjector } from './sessions-list-projector';
 import type { AcpStartInput } from './types';
+
+const PROMPTS_WRITE_ATTEMPTS = 3;
 
 export type ConversationHandleState =
   | 'closed'
@@ -34,7 +42,15 @@ export interface ConversationHandleDeps {
   releaseProjection(): void;
   listProjector: SessionsListProjector;
   terminals: Pick<AgentTerminalManager, 'listByConversation'>;
-  saveIntent(): void;
+  /**
+   * Re-persists the intent from `intentPayload()`. With `suspendedCause` the same write keeps
+   * the intent suspended: pass it whenever this handle no longer owns a live session, or the next
+   * boot would try to resume a conversation that is only retained. Resolves with the write outcome
+   * so state that must not be lost can be retried.
+   */
+  saveIntent(suspendedCause?: string): Promise<Result<void, { message: string }>>;
+  /** Reports a held-prompts write that still failed after its retries. */
+  onHeldPromptsPersistError?(error: unknown): void;
   persistIntent(
     prepare: () => SessionIntentUpdate | null
   ): Promise<Result<void, { message: string }>>;
@@ -61,8 +77,22 @@ export class ConversationHandle {
   private retainedValue: RetainedPresentation;
   private activationWasUntouched = false;
   private finalHistoryValue: SessionRecord['cell']['finalHistory'] = null;
-  /** Queued prompts that never reached the agent; in memory until the composer takes them. */
-  private returnedPromptsValue: readonly QueuedPrompt[] = [];
+  /**
+   * Queued prompts the agent exited without getting; held until the composer takes them back,
+   * and written with the intent so a restart keeps them.
+   */
+  private returnedPromptsValue: readonly QueuedPrompt[];
+  /** The last held-prompt shape written to the intent, serialized, to skip unchanged writes. */
+  private persistedHeldPromptsValue: string;
+  /** The shape of a held-prompt write already in flight, serialized. */
+  private pendingHeldPromptsValue: string | null = null;
+  /** Held-prompt writes in flight; each new state triggers its own queued write. */
+  private readonly heldPromptsWrites = new Set<Promise<void>>();
+  /**
+   * Whether this handle ever held prompts, so quitting writes the final list even if it looks
+   * unchanged: an in-flight write may have persisted a shape it could not acknowledge.
+   */
+  private heldPromptsTouched: boolean;
   private desiredRevisionValue = 0;
   private freshRequested = false;
   // An in-flight attachment can carry options read before an explicit selection completed.
@@ -72,6 +102,9 @@ export class ConversationHandle {
   // provider connection is gone. Disposing the old cell alone cannot prove that.
   private providerClose: { record: SessionRecord; task: Promise<void>; failed: boolean } | null =
     null;
+  /** Ends option changes the agent has not answered, so none outlives a stop, delete or quit. */
+  private optionCalls = new AbortController();
+  private optionChanges = 0;
   private readonly activation: LifecycleCell<
     void,
     SessionRecord,
@@ -86,9 +119,15 @@ export class ConversationHandle {
     public initialQueueConsumed: boolean,
     public everMaterialized: boolean,
     retained?: RetainedPresentation,
-    private unstarted = descriptor.sessionId === null
+    private unstarted = descriptor.sessionId === null,
+    /** Prompts restored from the intent: held, never handed to the agent, in queue order. */
+    heldPrompts: readonly QueuedPrompt[] = []
   ) {
     this.conversationId = descriptor.conversationId;
+    this.returnedPromptsValue = [...heldPrompts];
+    this.heldPromptsTouched = heldPrompts.length > 0;
+    // Restored prompts are already on disk: only a change to them needs another write.
+    this.persistedHeldPromptsValue = this.serializedHeldPrompts();
     this.retainedValue =
       retained ?? emptyRetainedPresentation(configuredFromDescriptor(descriptor));
     this.activation = createLifecycleCell({
@@ -151,9 +190,94 @@ export class ConversationHandle {
 
   private setReturnedPrompts(prompts: readonly QueuedPrompt[]): void {
     this.returnedPromptsValue = prompts;
+    this.heldPromptsTouched = true;
     if (this.stateValue === 'suspended' || this.stateValue === 'stopping') this.publishSuspended();
     const record = this.recordValue;
     if (record && this.canPublishRecord(record)) this.syncRecord(record);
+    this.persistHeldPromptsIfChanged();
+  }
+
+  /**
+   * Prompts the agent exited without getting and the composer has not taken back yet, in the
+   * order they were queued. These are the ones a restart must not lose.
+   */
+  private heldPrompts(): QueuedPrompt[] {
+    return [...this.returnedPromptsValue];
+  }
+
+  private serializedHeldPrompts(): string {
+    return JSON.stringify(persistedHeldPrompts(this.returnedPromptsValue));
+  }
+
+  /**
+   * Writes the held prompts as soon as they change, so quitting before the composer takes them
+   * back keeps them: a restart publishes them as returned prompts again. A suspended handle
+   * writes them suspended, so the restart restores the conversation instead of resuming it.
+   * A write is acknowledged only after it succeeds: a failed removal must stay retryable or a
+   * restart would resurrect a prompt the composer has already taken back.
+   */
+  private persistHeldPromptsIfChanged(): void {
+    if (!this.everMaterialized || this.disposedValue || this.stateValue === 'killed') return;
+    const requested = this.serializedHeldPrompts();
+    if (requested === this.pendingHeldPromptsValue) return;
+    // A pending write of an older shape will read the current list when it runs; a later
+    // change back to the last acknowledged shape still needs its own write, because that
+    // pending write may have read the intermediate shape before this change landed.
+    if (requested === this.persistedHeldPromptsValue && this.pendingHeldPromptsValue === null) {
+      return;
+    }
+    this.pendingHeldPromptsValue = requested;
+    this.trackHeldPromptsWrite(this.writeHeldPrompts(requested));
+  }
+
+  private trackHeldPromptsWrite(write: Promise<void>): void {
+    this.heldPromptsWrites.add(write);
+    void write.then(
+      () => this.heldPromptsWrites.delete(write),
+      () => this.heldPromptsWrites.delete(write)
+    );
+  }
+
+  private async writeHeldPrompts(requested: string): Promise<void> {
+    try {
+      for (let attempt = 0; attempt < PROMPTS_WRITE_ATTEMPTS; attempt += 1) {
+        const saved = await this.deps.saveIntent(this.heldPromptsSuspendedCause());
+        if (saved.success) {
+          // A later change may have been what this queued write actually persisted; keep the
+          // older shape unacknowledged so the next change (or quit) writes the newer one.
+          if (this.serializedHeldPrompts() === requested) {
+            this.persistedHeldPromptsValue = requested;
+          }
+          return;
+        }
+      }
+      this.deps.onHeldPromptsPersistError?.(
+        new Error(
+          requested === '[]'
+            ? 'Failed to persist removed held prompts'
+            : 'Failed to persist held prompts'
+        )
+      );
+    } catch (error) {
+      this.deps.onHeldPromptsPersistError?.(error);
+    } finally {
+      if (this.pendingHeldPromptsValue === requested) this.pendingHeldPromptsValue = null;
+    }
+  }
+
+  private heldPromptsSuspendedCause(): string | undefined {
+    return this.stateValue === 'active' || this.stateValue === 'materializing'
+      ? undefined
+      : 'returned-prompts';
+  }
+
+  /** A quit writes the final held list once more, retrying any failed removal. */
+  private async flushHeldPrompts(): Promise<void> {
+    if (!this.everMaterialized || this.stateValue === 'killed' || !this.heldPromptsTouched) return;
+    while (this.heldPromptsWrites.size > 0) await Promise.allSettled([...this.heldPromptsWrites]);
+    this.pendingHeldPromptsValue = null;
+    this.trackHeldPromptsWrite(this.writeHeldPrompts(this.serializedHeldPrompts()));
+    while (this.heldPromptsWrites.size > 0) await Promise.allSettled([...this.heldPromptsWrites]);
   }
 
   initializeSuspended(): void {
@@ -233,8 +357,42 @@ export class ConversationHandle {
     });
   }
 
-  stopActivation(): Promise<Result<void, never>> {
-    return this.activation.stop();
+  /** Limits for one option change sent to the agent. */
+  optionLimits(timeoutMs = OPTION_TIMEOUT_MS): RunWithTimeoutOptions {
+    return { signal: this.optionCalls.signal, clock: this.deps.clock, timeoutMs };
+  }
+
+  get isChangingOption(): boolean {
+    return this.optionChanges > 0;
+  }
+
+  async trackOptionChange<T>(change: () => Promise<T>): Promise<T> {
+    this.optionChanges += 1;
+    try {
+      return await change();
+    } finally {
+      this.optionChanges -= 1;
+    }
+  }
+
+  /**
+   * The activation runs starts, option changes and stops one at a time, so an option change the
+   * agent never answers would hold this stop back forever. A slow one gets the drain time to
+   * finish, then it is ended.
+   */
+  async stopActivation(): Promise<Result<void, never>> {
+    const timer = (this.deps.clock ?? systemClock).schedule(
+      this.deps.activationDrainTimeoutMs,
+      () => this.optionCalls.abort(new Error('The session was stopped before the agent answered.'))
+    );
+    try {
+      return await this.activation.stop();
+    } finally {
+      timer.dispose();
+      if (this.isCurrent() && this.optionCalls.signal.aborted) {
+        this.optionCalls = new AbortController();
+      }
+    }
   }
 
   async interrupt(record: SessionRecord): Promise<void> {
@@ -349,6 +507,7 @@ export class ConversationHandle {
     this.stateValue = 'killed';
     this.materializationAbort?.abort(reason);
     this.materializationAbort = null;
+    this.optionCalls.abort(reason);
     this.recordValue = null;
     this.deps.projection.source.set({ kind: 'closed' });
     this.deps.listProjector.remove(this.conversationId);
@@ -460,6 +619,21 @@ export class ConversationHandle {
     return this.persistSession(record, false, { consumeInitialQueue: true });
   }
 
+  /**
+   * Takes back `commitInitialQueue` for a start that ended before sending anything, so the next
+   * start sends the first prompts. A lost session already returned them to the composer.
+   * Only a stopped start gets here, so the intent is written suspended.
+   */
+  async restoreInitialQueue(record: SessionRecord, unstarted: boolean): Promise<void> {
+    if (!this.isEpochCurrent(record.epoch) || !this.initialQueueConsumed) return;
+    if (record.cell.sessionGone) return;
+    this.initialQueueConsumed = false;
+    this.unstarted = unstarted;
+    for (let attempt = 0; attempt < PROMPTS_WRITE_ATTEMPTS; attempt += 1) {
+      if ((await this.deps.saveIntent('user')).success) return;
+    }
+  }
+
   updateOption(configId: string, value: string | boolean | null): void {
     this.explicitOptions.set(configId, value);
     const options = { ...this.descriptor.options };
@@ -469,11 +643,7 @@ export class ConversationHandle {
       if (this.recordValue?.clearedOptions) delete this.recordValue.clearedOptions[configId];
     }
     this.updateConfigured({ options });
-    this.updateDescriptor({ options }, true);
-  }
-
-  updateProviderSessionId(sessionId: string): void {
-    this.updateDescriptor({ sessionId });
+    this.updateDescriptor({ options });
   }
 
   refreshDescriptor(descriptor: AcpStartInput): void {
@@ -505,7 +675,7 @@ export class ConversationHandle {
   }
 
   saveIntent(): void {
-    if (this.isCurrent()) this.deps.saveIntent();
+    if (this.isCurrent()) void this.deps.saveIntent();
   }
 
   async preserveSession(record: SessionRecord): Promise<Result<void, ActivationStartError>> {
@@ -571,25 +741,22 @@ export class ConversationHandle {
     unstarted: boolean,
     initialQueueConsumed = this.initialQueueConsumed
   ) {
-    return {
-      payload: {
-        version: '1',
-        conversationId: this.conversationId,
-        providerId: this.descriptor.providerId,
-        cwd: this.descriptor.cwd,
-        sessionId,
-        unstarted,
-        initialQueueConsumed,
-        configured: retained.configured,
-        presentation: persistedPresentation(retained),
-      } as unknown as Serializable,
+    const payload = buildPersistedIntentPayload({
+      descriptor: this.descriptor,
+      retained,
+      unstarted,
+      initialQueueConsumed,
       sessionId,
-    };
+      heldPrompts: this.heldPrompts(),
+    });
+    return { payload, sessionId };
   }
 
   async dispose(): Promise<void> {
     if (this.disposedValue) return;
+    await this.flushHeldPrompts();
     this.disposedValue = true;
+    this.optionCalls.abort(new Error('ACP conversation directory disposed'));
     if (this.stateValue !== 'killed') {
       this.epochValue += 1;
       this.materializationAbort?.abort(new Error('ACP conversation directory disposed'));
@@ -629,14 +796,10 @@ export class ConversationHandle {
     }
   }
 
-  private updateDescriptor(patch: Partial<AcpStartInput>, persistEvenUnchanged = false): void {
+  private updateDescriptor(patch: Partial<AcpStartInput>): void {
     if (!this.isCurrent()) return;
-    const changed = Object.entries(patch).some(
-      ([key, value]) => this.descriptor[key as keyof AcpStartInput] !== value
-    );
-    if (!changed && !persistEvenUnchanged) return;
     this.descriptor = { ...this.descriptor, ...patch };
-    if (this.everMaterialized) this.deps.saveIntent();
+    if (this.everMaterialized) void this.deps.saveIntent();
   }
 
   private canPublishRecord(record: SessionRecord): boolean {
@@ -735,7 +898,7 @@ export class ConversationHandle {
     };
     if (sameRetainedContent(this.retainedValue, nextContent)) return;
     this.retainedValue = { ...nextContent, observedAt: this.deps.now() };
-    if (this.everMaterialized) this.deps.saveIntent();
+    if (this.everMaterialized) void this.deps.saveIntent();
   }
 
   private updateConfigured(patch: Partial<RetainedPresentation['configured']>): void {
@@ -754,6 +917,42 @@ export class ConversationHandle {
     const record = this.recordValue;
     if (record && this.canPublishRecord(record)) this.syncRecord(record);
   }
+}
+
+export type PersistedIntentInput = {
+  descriptor: AcpStartInput;
+  retained: RetainedPresentation;
+  unstarted: boolean;
+  initialQueueConsumed: boolean;
+  /**
+   * The provider session this write is about, which can be newer than the descriptor's while a
+   * materialization is being committed. Defaults to the descriptor's.
+   */
+  sessionId?: string | null;
+  /** Prompts the agent exited without getting, held until the composer takes them back. */
+  heldPrompts?: readonly QueuedPrompt[];
+};
+
+/**
+ * The one place the persisted ACP intent payload is built. The restore path (`SessionManager`
+ * sanitizing an intent it could not rebuild a handle for) and a live handle must agree on every
+ * field, or a restart drops what the other one wrote; `heldPrompts` is the field that used to
+ * exist only in memory.
+ */
+export function buildPersistedIntentPayload(input: PersistedIntentInput): Serializable {
+  const { descriptor, retained, unstarted, initialQueueConsumed, heldPrompts } = input;
+  return {
+    version: '1',
+    conversationId: descriptor.conversationId,
+    providerId: descriptor.providerId,
+    cwd: descriptor.cwd,
+    sessionId: input.sessionId === undefined ? descriptor.sessionId : input.sessionId,
+    unstarted,
+    initialQueueConsumed,
+    configured: retained.configured,
+    presentation: persistedPresentation(retained),
+    ...(heldPrompts?.length ? { heldPrompts: persistedHeldPrompts(heldPrompts) } : {}),
+  } as unknown as Serializable;
 }
 
 function startingSnapshot(retained: RetainedPresentation): ActivationSnapshot {

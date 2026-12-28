@@ -1,6 +1,6 @@
 import type { HostRef } from '@emdash/core/primitives/host/api';
-import { isValidSkillName } from '@emdash/core/primitives/skills/api';
-import { Button, Dialog, Input, Label, Textarea } from '@emdash/ui/react/primitives';
+import { skillNameProblem } from '@emdash/core/primitives/skills/api';
+import { Button, Dialog, Input, Label, Textarea, useToast } from '@emdash/ui/react/primitives';
 import { useQueryClient } from '@tanstack/react-query';
 import React, { useState } from 'react';
 import { useModalController } from '@core/manifests/browser/modal-api';
@@ -8,11 +8,13 @@ import { ConfirmButton } from '@core/primitives/keybindings/browser/confirm-butt
 import { defineModal } from '@core/primitives/modals/react';
 import { useCloseGuard } from '@core/primitives/modals/react/use-close-guard';
 import { captureTelemetry } from '@core/primitives/telemetry/browser/telemetry-client';
+import { agentAvailability } from '../agent-availability';
 import { getSkillsClient } from '../client';
 
 export function CreateSkillModal({ host }: { host: HostRef }) {
   const { complete, dismiss } = useModalController('createSkillModal');
   const queryClient = useQueryClient();
+  const { toast } = useToast();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [content, setContent] = useState('');
@@ -25,8 +27,9 @@ export function CreateSkillModal({ host }: { host: HostRef }) {
     setCreateError(null);
 
     const trimmedName = name.trim();
-    if (!isValidSkillName(trimmedName)) {
-      setCreateError('Name must be lowercase letters, numbers, and hyphens (2-64 chars).');
+    const nameProblem = skillNameProblem(trimmedName);
+    if (nameProblem) {
+      setCreateError(nameProblem);
       return;
     }
     if (!description.trim()) {
@@ -50,6 +53,8 @@ export function CreateSkillModal({ host }: { host: HostRef }) {
       }
 
       captureTelemetry('skill_created');
+      const created = result.data.skills.find((s) => s.installId === trimmedName);
+      toast('Skill created', { description: `${trimmedName}. ${agentAvailability(created)}` });
       complete();
       void queryClient.invalidateQueries({ queryKey: ['skills', 'catalog'] });
     } catch (error) {
@@ -81,7 +86,7 @@ export function CreateSkillModal({ host }: { host: HostRef }) {
               }}
               className="text-sm"
             />
-            <p className="text-muted-foreground text-[10px]">
+            <p className="text-[10px] text-muted-foreground">
               Lowercase letters, numbers, and hyphens
             </p>
           </div>
@@ -112,12 +117,12 @@ export function CreateSkillModal({ host }: { host: HostRef }) {
               }}
               className="field-sizing-fixed h-64 max-h-[40dvh] resize-y overflow-y-auto font-mono text-sm"
             />
-            <p className="text-muted-foreground text-[10px]">
+            <p className="text-[10px] text-muted-foreground">
               Define what this skill does and how agents should use it
             </p>
           </div>
 
-          {createError && <p className="text-destructive text-xs">{createError}</p>}
+          {createError && <p className="text-xs text-destructive">{createError}</p>}
         </div>
       </Dialog.Body>
 

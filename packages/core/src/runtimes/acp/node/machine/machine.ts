@@ -10,7 +10,7 @@ import type {
   StopReason,
 } from '#runtimes/acp/api';
 import { acpErr, makeTurnId } from '#runtimes/acp/api';
-import { createMachine, type Machine, type MachineBatch } from './primitive';
+import { createMachine, type Machine, type MachineBatch } from './primitive/machine';
 
 export type SessionPhase =
   | { kind: 'starting' }
@@ -129,6 +129,9 @@ export function decide(
 ): Result<DomainEvent[], AcpRuntimeError> {
   switch (cmd.type) {
     case 'Prompt':
+      if (s.phase.kind === 'closed') {
+        return acpErr.invalidState(`Cannot send a prompt while session is '${s.phase.kind}'`);
+      }
       if (
         s.phase.kind === 'working' ||
         s.phase.kind === 'cancelling' ||
@@ -146,7 +149,10 @@ export function decide(
       return ok([{ type: 'PromptQueued', prompt: cmd.prompt }]);
 
     case 'Cancel':
-      if (s.phase.kind !== 'working' && !s.agentTurnActive && s.backgroundAgentCount === 0) {
+      if (
+        s.phase.kind === 'closed' ||
+        (s.phase.kind !== 'working' && !s.agentTurnActive && s.backgroundAgentCount === 0)
+      ) {
         return ok([]);
       }
       return ok([{ type: 'CancellationRequested' }]);
@@ -165,7 +171,11 @@ export function decide(
 
     case 'ReorderQueue': {
       const knownIds = new Set(s.queuedPrompts.map((prompt) => prompt.id));
-      if (cmd.ids.length !== knownIds.size || cmd.ids.some((id) => !knownIds.has(id))) {
+      if (
+        cmd.ids.length !== knownIds.size ||
+        new Set(cmd.ids).size !== cmd.ids.length ||
+        cmd.ids.some((id) => !knownIds.has(id))
+      ) {
         return acpErr.invalidState('Queue reorder ids must match the queued prompts');
       }
       return ok([{ type: 'QueueReordered', ids: cmd.ids }]);
@@ -424,7 +434,13 @@ export function evolve(
     case 'ProcessClosed': {
       const { effects: drainEffects } = cancelPermissions(s, () => true);
       return {
-        state: { ...s, phase: { kind: 'closed', exitCode: ev.exitCode }, pendingPermissions: [] },
+        state: {
+          ...s,
+          phase: { kind: 'closed', exitCode: ev.exitCode },
+          pendingPermissions: [],
+          agentTurnActive: false,
+          backgroundAgentCount: 0,
+        },
         effects: [
           ...drainEffects,
           { type: 'settleAgents', scope: 'all', status: 'failed' },
@@ -550,9 +566,6 @@ export class SessionMachine {
   get nextTurnIndex(): number {
     return this.machine.current().nextTurnIndex;
   }
-  get lastStopReason(): StopReason | null {
-    return this.machine.current().lastStopReason;
-  }
   get queuedPrompts(): readonly QueuedPrompt[] {
     return this.machine.current().queuedPrompts;
   }
@@ -561,26 +574,6 @@ export class SessionMachine {
   }
   get holdsAgentTurn(): boolean {
     return holdsAgentTurn(this.machine.current());
-  }
-  get backgroundAgentCount(): number {
-    return this.machine.current().backgroundAgentCount;
-  }
-  get isWorking(): boolean {
-    const phase = this.machine.current().phase;
-    return phase.kind === 'working' || phase.kind === 'cancelling';
-  }
-  get canSubmit(): boolean {
-    return isPromptReady(this.lifecycle);
-  }
-  get canCancel(): boolean {
-    const state = this.machine.current();
-    return (
-      state.phase.kind === 'working' || state.agentTurnActive || state.backgroundAgentCount > 0
-    );
-  }
-  get isGenerating(): boolean {
-    const state = this.machine.current();
-    return this.isWorking || state.agentTurnActive || state.backgroundAgentCount > 0;
   }
 
   dispatch(
@@ -604,9 +597,8 @@ export class SessionMachine {
   }
 
   subscribe(
-    listener: (batch: MachineBatch<SessionMachineState, Command, DomainEvent, Effect>) => void
+    listener: (batch: MachineBatch<SessionMachineState, DomainEvent, Effect>) => void
   ): Unsubscribe {
     return this.machine.subscribe(listener);
   }
 }
-// The state machine for the ACP Session

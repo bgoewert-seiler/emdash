@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useConnectedIssueProviders } from './use-connected-issue-providers';
 
 const mocks = vi.hoisted(() => ({
@@ -20,7 +20,22 @@ vi.mock('@core/features/projects/api/browser/stores/project-selectors', () => ({
   getProjectSettingsStore: mocks.settings,
 }));
 
-afterEach(() => {
+let dom: JSDOM;
+let container: HTMLElement;
+let root: Root;
+
+beforeEach(() => {
+  dom = new JSDOM('<html><body><div id="root"></div></body></html>');
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('window', dom.window);
+  vi.stubGlobal('document', dom.window.document);
+  container = dom.window.document.getElementById('root')!;
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  dom.window.close();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -66,12 +81,6 @@ describe('project issue provider availability', () => {
     mocks.settings.mockReturnValue({
       durableDomains: { integrationAccounts: { stored: {} } },
     });
-    const dom = new JSDOM('<html><body><div id="root"></div></body></html>');
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    vi.stubGlobal('window', dom.window);
-    vi.stubGlobal('document', dom.window.document);
-    const container = dom.window.document.getElementById('root')!;
-    const root = createRoot(container);
     function Probe() {
       const result = useConnectedIssueProviders({
         projectId: 'project',
@@ -80,13 +89,8 @@ describe('project issue provider availability', () => {
       });
       return React.createElement('span', {}, result.connectedProviders.join(','));
     }
-    try {
-      await act(async () => root.render(withQueryClient(Probe)));
-      expect(container.textContent).toBe(expected.join(','));
-    } finally {
-      await act(async () => root.unmount());
-      dom.window.close();
-    }
+    await act(async () => root.render(withQueryClient(Probe)));
+    expect(container.textContent).toBe(expected.join(','));
   });
 
   it.each([true, false])(
@@ -108,26 +112,15 @@ describe('project issue provider availability', () => {
           integrationAccounts: { stored: { linear: { kind: 'none' } } },
         },
       });
-      const dom = new JSDOM('<html><body><div id="root"></div></body></html>');
-      vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-      vi.stubGlobal('window', dom.window);
-      vi.stubGlobal('document', dom.window.document);
-      const container = dom.window.document.getElementById('root')!;
-      const root = createRoot(container);
       let result: ReturnType<typeof useConnectedIssueProviders> | undefined;
       function Probe() {
         result = useConnectedIssueProviders({ projectId: 'project' });
         return null;
       }
-      try {
-        await act(async () => root.render(withQueryClient(Probe)));
-        expect(result?.connectedProviders).toEqual([]);
-        expect(result?.isProviderUsable('linear')).toBe(false);
-        expect(result?.hasAnyIssueIntegration).toBe(false);
-      } finally {
-        await act(async () => root.unmount());
-        dom.window.close();
-      }
+      await act(async () => root.render(withQueryClient(Probe)));
+      expect(result?.connectedProviders).toEqual([]);
+      expect(result?.isProviderUsable('linear')).toBe(false);
+      expect(result?.hasAnyIssueIntegration).toBe(false);
     }
   );
 
@@ -138,23 +131,12 @@ describe('project issue provider availability', () => {
       isLoadingAccounts: false,
       accountsError: new Error('Accounts could not be loaded'),
     });
-    const dom = new JSDOM('<html><body><div id="root"></div></body></html>');
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-    vi.stubGlobal('window', dom.window);
-    vi.stubGlobal('document', dom.window.document);
-    const container = dom.window.document.getElementById('root')!;
-    const root = createRoot(container);
     function Probe() {
       const result = useConnectedIssueProviders();
       return React.createElement('span', {}, result.error);
     }
-    try {
-      await act(async () => root.render(withQueryClient(Probe)));
-      expect(container.textContent).toBe('Accounts could not be loaded');
-    } finally {
-      await act(async () => root.unmount());
-      dom.window.close();
-    }
+    await act(async () => root.render(withQueryClient(Probe)));
+    expect(container.textContent).toBe('Accounts could not be loaded');
   });
 
   it.each([true, false])(
@@ -177,23 +159,12 @@ describe('project issue provider availability', () => {
           integrationAccounts: { stored: { linear: { kind: 'account', accountId: 'b' } } },
         },
       });
-      const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>');
-      vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-      vi.stubGlobal('window', dom.window);
-      vi.stubGlobal('document', dom.window.document);
-      const container = dom.window.document.getElementById('root')!;
-      const root = createRoot(container);
       function Probe() {
         const result = useConnectedIssueProviders({ projectId: 'project' });
         return React.createElement('span', {}, result.connectedProviders.join(','));
       }
-      try {
-        await act(async () => root.render(withQueryClient(Probe)));
-        expect(container.textContent).toBe('linear');
-      } finally {
-        await act(async () => root.unmount());
-        dom.window.close();
-      }
+      await act(async () => root.render(withQueryClient(Probe)));
+      expect(container.textContent).toBe('linear');
     }
   );
 

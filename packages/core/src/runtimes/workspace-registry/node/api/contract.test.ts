@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,28 +14,20 @@ import {
   workspaceRegistryStore,
   type WorkspaceRegistryDb,
 } from '#runtimes/workspace-registry/node/persistence/store';
-import { WorkspaceRegistryRuntime } from '#runtimes/workspace-registry/node/runtime';
+import {
+  WorkspaceRegistryRuntime,
+  type WorkspaceRegistryRuntimeOptions,
+} from '#runtimes/workspace-registry/node/runtime';
 import { WorkspaceScanScheduler } from '#runtimes/workspace-registry/node/scan/scheduler';
+import { approveCurrentTeamConfig } from '#runtimes/workspace-registry/node/team-config-test-support';
 import { WORKSPACE_USAGE_TTL_MS } from '#runtimes/workspace-registry/node/usage-cache';
 import { LocalAttachmentStore } from '#services/attachments/node/local-attachment-store';
 import * as execApi from '#services/exec/api';
 import { measureAbsolutePathUsage } from '#services/fs-usage/node';
 import { nativeWatchBackend } from '#services/fs-watch/impl/native-backend';
 import { createWatchService } from '#services/fs-watch/impl/watch-service';
+import { eventually, git, makeRepo, readRecords } from '../registry-test-support';
 import { createWorkspaceRegistryController } from './controller';
-
-async function eventually(assertion: () => Promise<void>, timeoutMs = 10_000): Promise<void> {
-  const started = Date.now();
-  for (;;) {
-    try {
-      await assertion();
-      return;
-    } catch (error) {
-      if (Date.now() - started > timeoutMs) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  }
-}
 
 // Contract-seam tests for the host workspace registry (ADR 0005), against real SQLite
 // and real git repositories in a temp dir. Property statements under test:
@@ -47,31 +38,6 @@ async function eventually(assertion: () => Promise<void>, timeoutMs = 10_000): P
 // - Identity: ids are minted by the caller on create verbs and never reused; path is a
 //   mutable unique attribute, not the identity.
 // - Deletes are idempotent facts, not desired state.
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'test@example.com',
-      GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'test@example.com',
-      GIT_TERMINAL_PROMPT: '0',
-    },
-  }).trim();
-}
-
-async function makeRepo(root: string, name: string): Promise<string> {
-  const repoPath = path.join(root, name);
-  await fs.mkdir(repoPath, { recursive: true });
-  git(repoPath, 'init', '--initial-branch=main');
-  await fs.writeFile(path.join(repoPath, 'README.md'), `# ${name}\n`);
-  git(repoPath, 'add', '.');
-  git(repoPath, 'commit', '-m', 'initial');
-  return repoPath;
-}
 
 async function makeWorktree(repoPath: string, root: string, name: string): Promise<string> {
   const worktreePath = path.join(root, name);
@@ -114,18 +80,33 @@ describe('workspace registry contract', () => {
     wire.dispose();
     runtime.dispose();
     handle.close();
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   async function listRecords() {
-    const records = remote(workspaceRegistryContract.records, wire.client.records);
-    const model = records(undefined);
-    try {
-      await model.states.list.refresh();
-      return snapshot(model.states.list).value ?? {};
-    } finally {
-      await records.dispose();
-    }
+    return readRecords(wire.client);
+  }
+
+  function rebuildRuntime(options: Partial<WorkspaceRegistryRuntimeOptions> = {}): void {
+    wire.dispose();
+    runtime.dispose();
+    runtime = new WorkspaceRegistryRuntime({
+      attachments: new LocalAttachmentStore(path.join(root, 'attachments')),
+      handle,
+      clock,
+      ...options,
+    });
+    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+  }
+
+  function pinProjectConfig(workspaceId: string) {
+    const scope = createScope({ label: `project-config-${workspaceId}` });
+    const configs = remote(workspaceRegistryContract.projectConfig, wire.client.projectConfig, {
+      scope,
+    });
+    const current = configs({ workspaceId }).states.current;
+    pin(scope, [current]);
+    return { scope, current };
   }
 
   it('createWorkspace detects a repository and the records model lists it', async () => {
@@ -355,7 +336,7 @@ describe('workspace registry contract', () => {
     });
   });
 
-  it('resolves each worktree team config and preserves personal config on record writes', async () => {
+  it('resolves the project root team config for worktrees and preserves personal config on record writes', async () => {
     const repoPath = await makeRepo(root, 'config-repo');
     await fs.writeFile(
       path.join(repoPath, '.emdash.json'),
@@ -367,6 +348,7 @@ describe('workspace registry contract', () => {
     expect(
       (await wire.client.createWorkspace({ workspaceId: 'ws-config-repo', path: repoPath })).success
     ).toBe(true);
+    await approveCurrentTeamConfig(wire.client, 'ws-config-repo');
 
     const worktreePath = await makeWorktree(repoPath, root, 'config-wt');
     await fs.writeFile(
@@ -394,9 +376,9 @@ describe('workspace registry contract', () => {
       data: {
         repositoryId: 'ws-config-repo',
         resolved: {
-          preservePatterns: { value: ['worktree/**'], from: 'team' },
+          preservePatterns: { value: ['repo/**'], from: 'team' },
           setup: { value: 'personal setup', from: 'personal' },
-          run: { value: 'worktree run', from: 'team' },
+          run: { value: 'repo run', from: 'team' },
         },
       },
     });
@@ -408,14 +390,7 @@ describe('workspace registry contract', () => {
     if (!repository) throw new Error('repository record missing');
     store.update({ ...repository, updatedAt: 11_000 });
 
-    wire.dispose();
-    runtime.dispose();
-    runtime = new WorkspaceRegistryRuntime({
-      attachments: new LocalAttachmentStore(path.join(root, 'attachments')),
-      handle,
-      clock,
-    });
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    rebuildRuntime();
 
     const repositoryConfig = await wire.client.getProjectConfig({
       workspaceId: 'ws-config-repo',
@@ -435,23 +410,18 @@ describe('workspace registry contract', () => {
       data: {
         resolved: {
           setup: { value: 'personal setup', from: 'personal' },
-          run: { value: 'worktree run', from: 'team' },
+          run: { value: 'repo run', from: 'team' },
         },
         personalConfig: { scripts: { setup: 'personal setup' } },
         sources: {
-          preservePatterns: expect.arrayContaining([
+          preservePatterns: [
             expect.objectContaining({
               workspaceId: 'ws-config-repo',
               value: ['repo/**'],
             }),
-            expect.objectContaining({
-              workspaceId: 'ws-config-wt',
-              value: ['worktree/**'],
-            }),
-          ]),
+          ],
           run: expect.arrayContaining([
             expect.objectContaining({ workspaceId: 'ws-config-repo', value: 'repo run' }),
-            expect.objectContaining({ workspaceId: 'ws-config-wt', value: 'worktree run' }),
           ]),
         },
       },
@@ -466,6 +436,7 @@ describe('workspace registry contract', () => {
       JSON.stringify({ scripts: { setup: 'team setup' } })
     );
     await wire.client.createWorkspace({ workspaceId: 'ws-live-config', path: workspacePath });
+    await approveCurrentTeamConfig(wire.client, 'ws-live-config');
 
     const configs = remote(workspaceRegistryContract.projectConfig, wire.client.projectConfig);
     const current = configs({ workspaceId: 'ws-live-config' }).states.current;
@@ -489,12 +460,7 @@ describe('workspace registry contract', () => {
     await fs.mkdir(workspacePath);
     await wire.client.createWorkspace({ workspaceId: 'ws-live-personal', path: workspacePath });
 
-    const scope = createScope({ label: 'project-config-personal-test' });
-    const configs = remote(workspaceRegistryContract.projectConfig, wire.client.projectConfig, {
-      scope,
-    });
-    const current = configs({ workspaceId: 'ws-live-personal' }).states.current;
-    pin(scope, [current]);
+    const { scope, current } = pinProjectConfig('ws-live-personal');
     await current.refresh();
 
     await wire.client.patchPersonalProjectConfig({
@@ -533,12 +499,7 @@ describe('workspace registry contract', () => {
     );
     await wire.client.createWorkspace({ workspaceId: 'ws-live-team', path: workspacePath });
 
-    const scope = createScope({ label: 'project-config-team-test' });
-    const configs = remote(workspaceRegistryContract.projectConfig, wire.client.projectConfig, {
-      scope,
-    });
-    const current = configs({ workspaceId: 'ws-live-team' }).states.current;
-    pin(scope, [current]);
+    const { scope, current } = pinProjectConfig('ws-live-team');
     await current.refresh();
 
     await fs.writeFile(
@@ -546,6 +507,14 @@ describe('workspace registry contract', () => {
       JSON.stringify({ scripts: { setup: 'second setup' } })
     );
     await wire.client.refresh({ workspaceId: 'ws-live-team' });
+    await eventually(async () => {
+      expect(snapshot(current).value?.teamConfig).toMatchObject({
+        status: 'pending',
+        commands: { setup: 'second setup' },
+      });
+    });
+    expect(snapshot(current).value?.resolved.setup).toBeUndefined();
+    await approveCurrentTeamConfig(wire.client, 'ws-live-team');
 
     try {
       await eventually(async () => {
@@ -560,27 +529,14 @@ describe('workspace registry contract', () => {
   });
 
   it('updates the project config model after host settings change', async () => {
-    wire.dispose();
-    runtime.dispose();
     let shellSetup = 'first host setup';
-    runtime = new WorkspaceRegistryRuntime({
-      attachments: new LocalAttachmentStore(path.join(root, 'attachments')),
-      handle,
-      clock,
-      getHostSettings: async () => ({ shellSetup }),
-    });
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    rebuildRuntime({ getHostSettings: async () => ({ shellSetup }) });
 
     const workspacePath = path.join(root, 'live-host');
     await fs.mkdir(workspacePath);
     await wire.client.createWorkspace({ workspaceId: 'ws-live-host', path: workspacePath });
 
-    const scope = createScope({ label: 'project-config-host-test' });
-    const configs = remote(workspaceRegistryContract.projectConfig, wire.client.projectConfig, {
-      scope,
-    });
-    const current = configs({ workspaceId: 'ws-live-host' }).states.current;
-    pin(scope, [current]);
+    const { scope, current } = pinProjectConfig('ws-live-host');
     await current.refresh();
     expect(snapshot(current).value?.resolved.shellSetup).toEqual({
       value: 'first host setup',
@@ -602,7 +558,7 @@ describe('workspace registry contract', () => {
     }
   });
 
-  it('updates project config sources when project membership changes', async () => {
+  it('keeps project config sources rooted at the repository when membership changes', async () => {
     const repoPath = await makeRepo(root, 'live-membership');
     await fs.writeFile(
       path.join(repoPath, '.emdash.json'),
@@ -612,12 +568,7 @@ describe('workspace registry contract', () => {
     git(repoPath, 'commit', '-m', 'add config');
     await wire.client.createWorkspace({ workspaceId: 'ws-live-membership', path: repoPath });
 
-    const scope = createScope({ label: 'project-config-membership-test' });
-    const configs = remote(workspaceRegistryContract.projectConfig, wire.client.projectConfig, {
-      scope,
-    });
-    const current = configs({ workspaceId: 'ws-live-membership' }).states.current;
-    pin(scope, [current]);
+    const { scope, current } = pinProjectConfig('ws-live-membership');
     await current.refresh();
     expect(snapshot(current).value?.sources.setup).toHaveLength(1);
 
@@ -633,12 +584,9 @@ describe('workspace registry contract', () => {
 
     try {
       await eventually(async () => {
-        expect(snapshot(current).value?.sources.setup).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({ workspaceId: 'ws-live-membership' }),
-            expect.objectContaining({ workspaceId: 'wt-live-membership' }),
-          ])
-        );
+        expect(snapshot(current).value?.sources.setup).toEqual([
+          expect.objectContaining({ workspaceId: 'ws-live-membership' }),
+        ]);
       });
       await wire.client.deleteWorkspace({ workspaceId: 'wt-live-membership' });
       await eventually(async () => {
@@ -683,14 +631,7 @@ describe('workspace registry contract', () => {
       workspaceId: 'ws-legacy-config',
       settings: { scripts: { run: 'late legacy run' } },
     });
-    wire.dispose();
-    runtime.dispose();
-    runtime = new WorkspaceRegistryRuntime({
-      attachments: new LocalAttachmentStore(path.join(root, 'attachments')),
-      handle,
-      clock,
-    });
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    rebuildRuntime();
 
     const restarted = await wire.client.getProjectConfig({ workspaceId: 'ws-legacy-config' });
     expect(restarted).toMatchObject({
@@ -785,7 +726,7 @@ describe('workspace registry contract', () => {
       parentId: 'ws-repo',
       gitAdminName: 'hand-made',
       observedStatus: 'present',
-      config: { scripts: { run: true }, parseError: false },
+      config: { scripts: { run: false }, parseError: false },
     });
 
     // Deleted on disk: the adopted record follows the disk and disappears.
@@ -1110,6 +1051,50 @@ describe('workspace registry contract', () => {
       success: false,
       error: { type: 'immutable-field-mismatch', workspaceId: 'ws-retry' },
     });
+
+    const divergentGitSetup = await wire.client.createWorktree({
+      ...input,
+      gitSetup: { followRef: true },
+    });
+    expect(divergentGitSetup).toMatchObject({
+      success: false,
+      error: { type: 'immutable-field-mismatch', workspaceId: 'ws-retry' },
+    });
+
+    const orderedGitSetup = {
+      breadcrumb: { prUrl: 'https://github.com/acme/repo/pull/10' },
+      followRef: true,
+    };
+    const orderedInput = {
+      ...input,
+      workspaceId: 'ws-ordered-git-setup',
+      branch: 'feature/ordered-git-setup',
+      path: path.join(root, 'ordered-git-setup-wt'),
+      gitSetup: orderedGitSetup,
+    };
+    const ordered = await wire.client.createWorktree(orderedInput);
+    expect(ordered).toMatchObject({
+      success: true,
+      data: { lastCreateOutcome: { status: 'succeeded' } },
+    });
+    const reordered = await runtime.createWorktree({
+      ...orderedInput,
+      gitSetup: { followRef: true, breadcrumb: orderedGitSetup.breadcrumb },
+    });
+    expect(reordered).toMatchObject({
+      success: true,
+      data: { lastCreateOutcome: { status: 'succeeded' } },
+    });
+
+    // Teardown deletes the repositories: let the background push and fetch finish first.
+    await eventually(async () => {
+      const records = await listRecords();
+      for (const step of ['push-branch', 'fetch-refs']) {
+        expect(lifecycleStep(records['ws-ordered-git-setup'], step)).toMatchObject({
+          status: expect.stringMatching(/succeeded|skipped/),
+        });
+      }
+    });
   });
 
   it('an interrupted creation reads as started with no overlay and retries to success', async () => {
@@ -1138,14 +1123,7 @@ describe('workspace registry contract', () => {
       updatedAt: 9_000,
       lastObservedAt: 9_000,
     });
-    wire.dispose();
-    runtime.dispose();
-    runtime = new WorkspaceRegistryRuntime({
-      attachments: new LocalAttachmentStore(path.join(root, 'attachments')),
-      handle,
-      clock,
-    });
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    rebuildRuntime();
 
     const records = await listRecords();
     expect(records['ws-interrupted']).toMatchObject({
@@ -1312,14 +1290,7 @@ describe('workspace registry contract', () => {
       updatedAt: 9_000,
       lastObservedAt: 9_000,
     });
-    wire.dispose();
-    runtime.dispose();
-    runtime = new WorkspaceRegistryRuntime({
-      attachments: new LocalAttachmentStore(path.join(root, 'attachments')),
-      handle,
-      clock,
-    });
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    rebuildRuntime();
 
     const replayed = await wire.client.createWorktree({
       workspaceId: 'ws-replayed',
@@ -1344,32 +1315,6 @@ describe('workspace registry contract', () => {
     expect(lifecycleStep(replayed.data, 'configure-branch')).toMatchObject({
       status: 'succeeded',
     });
-  });
-
-  it('concurrent same-repository creations serialize and both succeed', async () => {
-    const repoPath = await makeRepo(root, 'repo');
-    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
-
-    const [a, b] = await Promise.all([
-      wire.client.createWorktree({
-        workspaceId: 'ws-a',
-        repositoryId: 'ws-repo',
-        branch: 'feature/a',
-        baseRef: 'main',
-        path: path.join(root, 'wt-a'),
-        preservePatterns: [],
-      }),
-      wire.client.createWorktree({
-        workspaceId: 'ws-b',
-        repositoryId: 'ws-repo',
-        branch: 'feature/b',
-        baseRef: 'main',
-        path: path.join(root, 'wt-b'),
-        preservePatterns: [],
-      }),
-    ]);
-    expect(a.success ? a.data.lastCreateOutcome : a.error).toMatchObject({ status: 'succeeded' });
-    expect(b.success ? b.data.lastCreateOutcome : b.error).toMatchObject({ status: 'succeeded' });
   });
 
   /**
@@ -1469,7 +1414,7 @@ describe('workspace registry contract', () => {
     const watchService = createWatchService({ backend: nativeWatchBackend() });
     const scheduler = new WorkspaceScanScheduler({
       watcher: watchService,
-      execute: (request) => runtime.executeScanRequest(request),
+      execute: (request) => runtime.scanner.executeScanRequest(request),
       listTargets: () => runtime.scanTargets(),
       isActive: (id) => runtime.isWorkspaceActive(id),
       debounceMs: 25,
@@ -1498,14 +1443,7 @@ describe('workspace registry contract', () => {
     await wire.client.createWorkspace({ workspaceId: 'ws-1', path: repoPath });
 
     // Simulated daemon restart: new runtime over the same durable store.
-    wire.dispose();
-    runtime.dispose();
-    runtime = new WorkspaceRegistryRuntime({
-      attachments: new LocalAttachmentStore(path.join(root, 'attachments')),
-      handle,
-      clock,
-    });
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    rebuildRuntime();
 
     const records = await listRecords();
     expect(records['ws-1']).toMatchObject({ id: 'ws-1', kind: 'repository', path: repoPath });

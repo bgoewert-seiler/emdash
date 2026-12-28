@@ -119,9 +119,7 @@ export const CreatePrModal = observer(function CreatePrModal({
   const fallbackRepository = useMemo(() => parseRepositoryRef(repositoryUrl), [repositoryUrl]);
   const targetRemotes = useMemo(
     () =>
-      fallbackRepository
-        ? getTargetRemotes(repo?.remotes ?? [], { host: fallbackRepository.host })
-        : [],
+      fallbackRepository ? getTargetRemotes(repo?.remotes ?? [], fallbackRepository.host) : [],
     [fallbackRepository, repo?.remotes]
   );
   const targetRemote = resolveCreatePrTargetRemote({
@@ -138,7 +136,6 @@ export const CreatePrModal = observer(function CreatePrModal({
     selectedBaseOverride ??
     resolveInitialBaseBranch(
       repo?.branchRefs.filter((branch) => branch.type === 'remote') ?? [],
-      undefined,
       defaultBranch,
       targetRemote?.remote.name ?? projectRemoteName
     );
@@ -161,7 +158,11 @@ export const CreatePrModal = observer(function CreatePrModal({
       if (push) {
         const workspace = workspaceRegistry.get(workspaceId);
         if (!workspace) throw new Error('Workspace is unavailable');
-        const pushResult = await workspace.get(gitCheckoutStoreToken).push();
+        const checkoutStore = workspace.get(gitCheckoutStoreToken);
+        // A branch without an upstream must be published; a plain push would fail.
+        const pushResult = checkoutStore.isPublished
+          ? await checkoutStore.push()
+          : await checkoutStore.publishCurrentBranch();
         if (!pushResult.success) {
           log.error('Failed to push branch:', pushResult.error);
           setError(formatPushErrorDetail(pushResult.error));
@@ -213,7 +214,7 @@ export const CreatePrModal = observer(function CreatePrModal({
       </Dialog.Header>
       <Dialog.Body className="space-y-4">
         {!hasProviderRemote && (
-          <p className="text-muted-foreground text-sm">
+          <p className="text-sm text-muted-foreground">
             No {providerName} remote detected. Configure a {providerName} remote to create {noun}s.
           </p>
         )}

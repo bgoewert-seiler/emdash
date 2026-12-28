@@ -8,7 +8,7 @@ type CSSExtra = { [key: string]: string };
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export interface PageNavItem {
-  /** Distinguishes this item from a divider; may be omitted. */
+  /** Distinguishes this item from a section; may be omitted. */
   kind?: undefined;
   id: string;
   label: string;
@@ -20,22 +20,13 @@ export interface PageNavItem {
   badge?: string;
 }
 
-export interface PageNavDivider {
-  kind: 'divider';
-  /**
-   * @deprecated Use PageNavSection instead. Labeled dividers still render as
-   * section labels for compatibility.
-   */
-  label?: string;
-}
-
 export interface PageNavSection {
   kind: 'section';
   id: string;
   label: string;
 }
 
-export type PageSidebarMenuItem = PageNavItem | PageNavDivider | PageNavSection;
+export type PageSidebarMenuItem = PageNavItem | PageNavSection;
 
 export interface PageSidebarMenuProps {
   items: PageSidebarMenuItem[];
@@ -49,6 +40,8 @@ export interface PageSidebarMenuProps {
   draggable?: boolean;
   className?: string;
   header?: React.ReactNode;
+  /** Navigation control shown alongside the header in a narrow responsive layout. */
+  compactMenu?: React.ReactNode;
   footer?: React.ReactNode;
   emptyMessage?: string;
 }
@@ -58,8 +51,7 @@ export interface PageSidebarMenuProps {
 /**
  * PageLayout.SidebarMenu — a self-contained sticky nav with clickable items.
  *
- * Generalizes the `PageSidebarMenu` used in the Library and Settings views:
- * sticky wrapper, w-52 nav column, idle/hover/active button states.
+ * Sticky wrapper, w-52 nav column, idle/hover/active button states.
  *
  * Usage:
  * ```tsx
@@ -81,6 +73,7 @@ function PageSidebarMenu({
   draggable = false,
   className,
   header,
+  compactMenu,
   footer,
   emptyMessage,
 }: PageSidebarMenuProps) {
@@ -90,16 +83,13 @@ function PageSidebarMenu({
 
   return (
     <div className={cx(styles.wrapper, className)} style={wrapperStyle}>
+      {compactMenu && <div className={styles.compactMenu}>{compactMenu}</div>}
       {header && <div className={styles.header}>{header}</div>}
       <nav className={styles.nav}>
         {items.length === 0 && emptyMessage && (
           <div className={styles.emptyMessage}>{emptyMessage}</div>
         )}
-        {items.map((item, index) => {
-          if (item.kind === 'divider') {
-            return <NavDivider key={`divider-${index}`} label={item.label} />;
-          }
-
+        {items.map((item) => {
           if (item.kind === 'section') {
             return <NavSection key={`section-${item.id}`} label={item.label} />;
           }
@@ -110,6 +100,7 @@ function PageSidebarMenu({
             <button
               key={id}
               type="button"
+              aria-current={compactMenu && isActive ? 'page' : undefined}
               onClick={() => onSelect(item)}
               className={styles.navItem({ active: isActive })}
             >
@@ -131,14 +122,6 @@ function PageSidebarMenu({
       {footer && <div className={styles.footer}>{footer}</div>}
     </div>
   );
-}
-
-function NavDivider({ label }: { label?: string }) {
-  if (label) {
-    return <NavSection label={label} />;
-  }
-
-  return <div className={styles.divider} role="separator" />;
 }
 
 function NavSection({ label }: { label: string }) {

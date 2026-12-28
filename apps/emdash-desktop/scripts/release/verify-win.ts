@@ -12,11 +12,11 @@ if (process.platform !== 'win32') {
 step('Verify Windows code signatures');
 
 const files = readdirSync(RELEASE_DIR).filter(
-  (f) => f.startsWith(ARTIFACT_PREFIX) && (f.endsWith('.exe') || f.endsWith('.msi'))
+  (f) => f.startsWith(ARTIFACT_PREFIX) && f.endsWith('.exe')
 );
 
 if (files.length === 0) {
-  fail('No .exe or .msi files found in release/ to verify');
+  fail('No .exe files found in release/ to verify');
 }
 
 let failed = false;
@@ -32,8 +32,9 @@ for (const f of files) {
         `Write-Host \\"Status: $($sig.Status)\\"; Write-Host \\"Subject: $($sig.SignerCertificate.Subject)\\""`
     );
     info(output);
-  } catch {
-    console.error(`Signature invalid on ${f}`);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(`Signature invalid on ${f}: ${reason}`);
     failed = true;
   }
 }

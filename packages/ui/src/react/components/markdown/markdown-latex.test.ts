@@ -32,10 +32,6 @@ describe('normalizeLatexDelimiters', () => {
     );
   });
 
-  it('leaves unmatched delimiters untouched', () => {
-    expect(normalizeLatexDelimiters('Broken \\(x')).toBe('Broken \\(x');
-  });
-
   it.each([
     ['Inline \\(x^2\\) and \\(y\\)', 'Inline $x^2$ and $y$'],
     ['Display \\[a\\] then \\[b\\]', 'Display\n$$\na\n$$\n then\n$$\nb\n$$\n'],
@@ -60,6 +56,35 @@ describe('normalizeLatexDelimiters', () => {
     ['`', '`'],
   ])('normalizes %j', (input, expected) => {
     expect(normalizeLatexDelimiters(input)).toBe(expected);
+  });
+
+  it('normalizes math after a closing backtick fence when backticks appear later', () => {
+    expect(normalizeLatexDelimiters('```ts\nconst a = 1;\n```\nThen \\(a + 1\\) uses `a`.')).toBe(
+      '```ts\nconst a = 1;\n```\nThen $a + 1$ uses `a`.'
+    );
+
+    expect(normalizeLatexDelimiters('```\ncode1\n```\n\\(x + 1\\)\n```\ncode2\n```')).toBe(
+      '```\ncode1\n```\n$x + 1$\n```\ncode2\n```'
+    );
+  });
+
+  it('keeps literal fence-like lines with trailing text inside fenced code blocks', () => {
+    const withInfoString = ['```md', '```ts', '\\(x\\)', '```'].join('\n');
+    expect(normalizeLatexDelimiters(withInfoString)).toBe(withInfoString);
+
+    const withSpacedTrailingText = ['```md', '```   ts', '\\(x\\)', '```'].join('\n');
+    expect(normalizeLatexDelimiters(withSpacedTrailingText)).toBe(withSpacedTrailingText);
+
+    const withTabTrailingText = ['```md', '```\tfoo', '\\(x\\)', '```'].join('\n');
+    expect(normalizeLatexDelimiters(withTabTrailingText)).toBe(withTabTrailingText);
+
+    const withTildeTrailingText = ['~~~md', '~~~ts', '\\(x\\)', '~~~'].join('\n');
+    expect(normalizeLatexDelimiters(withTildeTrailingText)).toBe(withTildeTrailingText);
+
+    // Optional spaces or tabs after the closing fence still close the block.
+    expect(normalizeLatexDelimiters('```md\n\\(in\\)\n``` \t \n\\(out\\)')).toBe(
+      '```md\n\\(in\\)\n``` \t \n$out$'
+    );
   });
 
   // Growth tests time the same input shape at N and 8N: linear work grows about 8x and

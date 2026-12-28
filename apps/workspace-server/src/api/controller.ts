@@ -19,6 +19,8 @@ export type WorkspaceWireControllerDeps = {
   startedAt?: number;
 };
 
+// Allow slow agent startup and transcript loading, but surface a hung start so the user can retry.
+const ACP_START_SESSION_TIMEOUT_MS = 5 * 60_000;
 const defaultStartedAt = Date.now();
 const defaultDaemonId = crypto.randomUUID();
 export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps) {
@@ -56,6 +58,11 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
     },
     acp: {
       ...forwardContractImpl(workspaceWireContract.acp, deps.runtimes.acp),
+      startSession: (input, meta) =>
+        deps.runtimes.acp.startSession(input, {
+          signal: meta.signal,
+          timeoutMs: ACP_START_SESSION_TIMEOUT_MS,
+        }),
       sendPrompt: (input, meta) =>
         deps.runtimes.acp.sendPrompt(input, { signal: meta.signal, timeoutMs: 0 }),
     },
@@ -104,24 +111,17 @@ function createPortForwardsController(): NonNullable<
 > {
   return {
     inspect: async ({ port }) => {
-      try {
-        const results = await Promise.all([
-          probeLoopbackPort('127.0.0.1', port),
-          probeLoopbackPort('::1', port),
-        ]);
-        const families = results.flatMap((result, index) =>
-          result ? ([index === 0 ? 'ipv4' : 'ipv6'] as const) : []
-        );
-        return ok({
-          listening: families.length > 0,
-          families,
-        });
-      } catch (error) {
-        return err({
-          type: 'io' as const,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
+      const results = await Promise.all([
+        probeLoopbackPort('127.0.0.1', port),
+        probeLoopbackPort('::1', port),
+      ]);
+      const families = results.flatMap((result, index) =>
+        result ? ([index === 0 ? 'ipv4' : 'ipv6'] as const) : []
+      );
+      return ok({
+        listening: families.length > 0,
+        families,
+      });
     },
   };
 }

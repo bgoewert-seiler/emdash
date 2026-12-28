@@ -1,4 +1,5 @@
-import { cp, lstat, mkdir, open, rename, rm, rmdir, unlink } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
+import { cp, lstat, mkdir, open, readdir, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { err, ok, type Result } from '@emdash/shared';
 import type { PortableRelativePath } from '#primitives/path/api';
@@ -8,18 +9,14 @@ import type { RootChange, RootResource } from '#runtimes/files/node/root/root-re
 
 export async function createFileInRoot(
   root: RootResource,
-  input: { path: PortableRelativePath; content?: string }
+  input: { path: PortableRelativePath }
 ): Promise<Result<RootChange[], FsError>> {
   const destination = await root.paths.resolveDestination(input.path);
   if (!destination.success) return destination;
   return root.runFileMutation(destination.data.absolutePath, async () => {
     try {
       const handle = await open(destination.data.absolutePath, 'wx');
-      try {
-        if (input.content !== undefined) await handle.writeFile(input.content, 'utf8');
-      } finally {
-        await handle.close();
-      }
+      await handle.close();
       return ok<RootChange[]>([{ kind: 'create', path: destination.data.path }]);
     } catch (error) {
       return err(toFsError(error, destination.data.path));
@@ -70,22 +67,29 @@ export async function moveBetweenRoots(
   }
   const destination = await to.root.paths.resolveDestination(to.path);
   if (!destination.success) return destination;
-  const available = await destinationAvailable(
-    destination.data.absolutePath,
-    destination.data.path
-  );
-  if (!available.success) return available;
-  return from.root.runFileMutation(source.data.absolutePath, async () => {
-    try {
-      await rename(source.data.absolutePath, destination.data.absolutePath);
-      return ok({
-        source: [{ kind: 'delete', path: source.data.path } as const],
-        target: [{ kind: 'create', path: destination.data.path } as const],
-      });
-    } catch (error) {
-      return err(toFsError(error, source.data.path));
+  return withMutationLocks(
+    [
+      { root: from.root, path: source.data.absolutePath },
+      { root: to.root, path: destination.data.absolutePath },
+    ],
+    async () => {
+      const available = await destinationAvailable(
+        destination.data.absolutePath,
+        destination.data.path,
+        source.data.absolutePath
+      );
+      if (!available.success) return available;
+      try {
+        await rename(source.data.absolutePath, destination.data.absolutePath);
+        return ok({
+          source: [{ kind: 'delete', path: source.data.path } as const],
+          target: [{ kind: 'create', path: destination.data.path } as const],
+        });
+      } catch (error) {
+        return err(toFsError(error, source.data.path));
+      }
     }
-  });
+  );
 }
 
 /** Copies an entry between two (possibly identical) operational roots. */
@@ -111,24 +115,60 @@ export async function copyBetweenRoots(
       message: 'A directory cannot be copied into itself',
     });
   }
-  const available = await destinationAvailable(
-    destination.data.absolutePath,
-    destination.data.path
-  );
-  if (!available.success) return available;
-  return from.root.runFileMutation(source.data.absolutePath, async () => {
-    try {
-      await cp(source.data.absolutePath, destination.data.absolutePath, {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-        verbatimSymlinks: true,
-      });
-      return ok({ target: [{ kind: 'create', path: destination.data.path } as const] });
-    } catch (error) {
-      return err(toFsError(error, source.data.path));
+  return withMutationLocks(
+    [
+      { root: from.root, path: source.data.absolutePath },
+      { root: to.root, path: destination.data.absolutePath },
+    ],
+    async () => {
+      const available = await destinationAvailable(
+        destination.data.absolutePath,
+        destination.data.path
+      );
+      if (!available.success) return available;
+      try {
+        await cp(source.data.absolutePath, destination.data.absolutePath, {
+          recursive: true,
+          force: false,
+          errorOnExist: true,
+          verbatimSymlinks: true,
+        });
+        return ok({ target: [{ kind: 'create', path: destination.data.path } as const] });
+      } catch (error) {
+        return err(toFsError(error, source.data.path));
+      }
     }
-  });
+  );
+}
+
+type MutationLock = Readonly<{ root: RootResource; path: string }>;
+
+function withMutationLocks<T>(locks: readonly MutationLock[], run: () => Promise<T>): Promise<T> {
+  const ordered = [...locks]
+    .sort(
+      (left, right) =>
+        compareStrings(left.path, right.path) ||
+        compareStrings(left.root.identity.rootId, right.root.identity.rootId)
+    )
+    .filter(
+      (lock, index, all) =>
+        index === 0 ||
+        lock.path !== all[index - 1]?.path ||
+        lock.root.identity.rootId !== all[index - 1]?.root.identity.rootId
+    );
+
+  const acquire = (index: number): Promise<T> => {
+    const lock = ordered[index];
+    if (!lock) return run();
+    return lock.root.runFileMutation(lock.path, () => acquire(index + 1));
+  };
+  return acquire(0);
+}
+
+function compareStrings(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
 }
 
 export async function deleteInRoot(
@@ -162,14 +202,31 @@ export async function deleteInRoot(
 
 async function destinationAvailable(
   absolutePath: string,
-  relativePath: string
+  relativePath: string,
+  movingFrom?: string
 ): Promise<Result<void, FsError>> {
   try {
-    await lstat(absolutePath);
+    const existing = await lstat(absolutePath, { bigint: true });
+    if (movingFrom && (await isRespelling(movingFrom, existing, absolutePath))) return ok<void>();
     return err({ type: 'already-exists', path: relativePath });
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT'
       ? ok<void>()
       : err(toFsError(error, relativePath));
   }
+}
+
+/**
+ * True when `destination` is found only because the file system ignores case (or Unicode form)
+ * and it is the source entry itself, as when renaming `Foo.ts` to `foo.ts` on macOS or Windows.
+ */
+async function isRespelling(
+  source: string,
+  destination: BigIntStats,
+  destinationPath: string
+): Promise<boolean> {
+  const current = await lstat(source, { bigint: true });
+  if (current.dev !== destination.dev || current.ino !== destination.ino) return false;
+  const names = await readdir(path.dirname(destinationPath));
+  return !names.includes(path.basename(destinationPath));
 }

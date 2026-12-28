@@ -6,11 +6,7 @@ import { LiveLogSource } from '@emdash/wire/live';
 import type { LeasedLiveModelProvider, LiveSource } from '@emdash/wire/rpc';
 import { cell, expose, family, peek, type Cell } from '@emdash/wire/state';
 import { createPathProfile, nativePathIdentityKey, type PathProfile } from '#primitives/path/api';
-import {
-  wireTerminalUrlDetector,
-  type DetectedPreviewUrl,
-  type TerminalPortProbe,
-} from '#services/preview-detection/node';
+import { createPreviewTracker, type TerminalPortProbe } from '#services/preview-detection/node';
 import {
   buildTerminalEnv,
   logLocalPtySpawnWarnings,
@@ -47,15 +43,8 @@ export type ScriptsRuntimeOptions = {
   userEnv: () => Promise<UserShellEnv>;
   /** Test seam for the dev-server URL detector's port liveness probe. */
   portProbe?: TerminalPortProbe;
-  now?: () => number;
   logger?: Logger;
   platform?: NodeJS.Platform;
-};
-
-type PreviewSource = {
-  emitData(chunk: string): void;
-  emitExit(): void;
-  dispose(): void;
 };
 
 type ActiveRun = {
@@ -65,6 +54,8 @@ type ActiveRun = {
   stopRequested: boolean;
   timedOut: boolean;
   kill: () => void;
+  /** Settles the run as cancelled when a newer start replaces its session. */
+  settleReplaced: () => void;
 };
 
 /**
@@ -100,25 +91,37 @@ export class ScriptsRuntime {
 
   private readonly registry: PtyRegistry;
   private readonly loadUserEnv: () => Promise<UserShellEnv>;
-  private readonly portProbe: TerminalPortProbe | undefined;
-  private readonly now: () => number;
   private readonly logger: Logger;
   private readonly platform: NodeJS.Platform;
   private readonly pathProfile: PathProfile;
   private readonly logs = new Map<string, LiveLogSource>();
   private readonly active = new Map<string, ActiveRun>();
-  private readonly previewSources = new Map<string, PreviewSource>();
+  private readonly previewTracker: ReturnType<
+    typeof createPreviewTracker<ScriptRunKey, ScriptDevServer>
+  >;
   private disposed = false;
 
   constructor(options: ScriptsRuntimeOptions) {
     this.registry = new PtyRegistry(options.spawner);
     this.loadUserEnv = options.userEnv;
-    this.portProbe = options.portProbe;
-    this.now = options.now ?? Date.now;
     this.logger = options.logger ?? noopLogger;
     this.platform = options.platform ?? process.platform;
     this.pathProfile = createPathProfile({
       style: this.platform === 'win32' ? 'win32' : 'posix',
+    });
+    this.previewTracker = createPreviewTracker({
+      list: this.devServersList,
+      portProbe: options.portProbe,
+      now: Date.now,
+      keyId: (key) => runKeyFor(key, this.pathProfile),
+      record: (key, server, detectedAt) => ({
+        key,
+        protocol: server.protocol,
+        host: server.host,
+        port: server.port,
+        urlPath: server.urlPath,
+        detectedAt,
+      }),
     });
   }
 
@@ -127,7 +130,7 @@ export class ScriptsRuntime {
     const runId = crypto.randomUUID();
     const shutdownMessage = 'Scripts runtime shut down';
     const cancelled = (message: string): Result<ScriptRunState, StartScriptRunError> => {
-      const now = this.now();
+      const now = Date.now();
       return ok({
         runId,
         script: input.script,
@@ -174,64 +177,62 @@ export class ScriptsRuntime {
           ...buildScriptEnv(input.workspacePath, input.facts),
         },
       });
-      session = await this.registry.create(
-        runKey,
-        spawnSpec({
-          command: input.command,
-          shellSetup: input.shellSetup,
-          shellProfile,
-          cwd: input.workspacePath,
-          env,
-          cols: input.cols ?? DEFAULT_COLS,
-          rows: input.rows ?? DEFAULT_ROWS,
-          platform: this.platform,
-          logger: this.logger,
-        }),
-        {
-          output: log,
-          onData: (chunk) => {
-            outputTail = appendOutputTail(outputTail, chunk);
-            this.updateRun(input, runId, (run) => ({ ...run, outputTail }));
-            this.previewSourceFor(input).emitData(chunk);
-          },
-          onExit: (info) => {
-            this.closePreviewSource(runKey);
-            const run = this.active.get(runKey);
-            if (run?.runId === runId) {
-              if (run.timer) clearTimeout(run.timer);
-              this.active.delete(runKey);
-            }
-            const finishedAt = this.now();
-            this.updateRun(input, runId, (current) => {
-              const next: ScriptRunState = {
-                ...current,
-                status: run?.stopRequested
-                  ? 'cancelled'
-                  : run?.timedOut
-                    ? 'timed-out'
-                    : info.exitCode === 0 && info.signal === null
-                      ? 'succeeded'
-                      : 'failed',
-                finishedAt,
-                exitCode: info.exitCode,
-                signal: info.signal,
-                outputTail,
-                message: run?.stopRequested
-                  ? 'Stopped'
-                  : run?.timedOut
-                    ? `Timed out after ${input.timeoutMs}ms`
-                    : info.exitCode === 0 && info.signal === null
-                      ? undefined
-                      : info.signal !== null
-                        ? `Exited with signal ${info.signal}`
-                        : `Exited with code ${info.exitCode ?? 'unknown'}`,
-              };
-              resolveSettled(next);
-              return next;
-            });
-          },
-        }
-      );
+      const spec = spawnSpec({
+        command: input.command,
+        shellSetup: input.shellSetup,
+        shellProfile,
+        cwd: input.workspacePath,
+        env,
+        cols: input.cols ?? DEFAULT_COLS,
+        rows: input.rows ?? DEFAULT_ROWS,
+        platform: this.platform,
+        logger: this.logger,
+      });
+      // An older start of this script may have become active while this one resolved its env.
+      // The create below disposes that run's session, which suppresses its exit, so settle the
+      // run here; nothing is awaited between this and the create.
+      const replaced = this.active.get(runKey);
+      if (replaced) {
+        this.active.delete(runKey);
+        replaced.settleReplaced();
+      }
+      session = await this.registry.create(runKey, spec, {
+        output: log,
+        onData: (chunk) => {
+          outputTail = appendOutputTail(outputTail, chunk);
+          this.updateRun(input, runId, (run) => ({ ...run, outputTail }));
+          this.previewTracker
+            .sourceFor({ workspacePath: input.workspacePath, script: input.script })
+            .emitData(chunk);
+        },
+        onExit: (info) => {
+          this.previewTracker.close(runKey);
+          const run = this.active.get(runKey);
+          if (run?.runId !== runId) return;
+          if (run.timer) clearTimeout(run.timer);
+          this.active.delete(runKey);
+          settle({
+            status: run.stopRequested
+              ? 'cancelled'
+              : run.timedOut
+                ? 'timed-out'
+                : info.exitCode === 0 && info.signal === null
+                  ? 'succeeded'
+                  : 'failed',
+            exitCode: info.exitCode,
+            signal: info.signal,
+            message: run.stopRequested
+              ? 'Stopped'
+              : run.timedOut
+                ? `Timed out after ${input.timeoutMs}ms`
+                : info.exitCode === 0 && info.signal === null
+                  ? undefined
+                  : info.signal !== null
+                    ? `Exited with signal ${info.signal}`
+                    : `Exited with code ${info.exitCode ?? 'unknown'}`,
+          });
+        },
+      });
     } catch (error) {
       if (error instanceof PtyCreateCancelledError && error.reason === 'replaced') {
         return cancelled('Replaced by a newer run');
@@ -246,6 +247,25 @@ export class ScriptsRuntime {
     }
     if (this.disposed) return cancelled(shutdownMessage);
 
+    const initial: ScriptRunState = {
+      runId,
+      script: input.script,
+      provenance: input.provenance,
+      status: 'running',
+      startedAt: Date.now(),
+      pid: session.getPid(),
+      outputTail: '',
+    };
+    const identity = { workspacePath: this.workspaceStateKey(input.workspacePath) };
+    const releaseState = this.runStates.retain(identity);
+    const settle = (
+      outcome: Pick<ScriptRunState, 'status' | 'exitCode' | 'signal' | 'message'>
+    ) => {
+      const next = { ...initial, ...outcome, finishedAt: Date.now(), outputTail };
+      this.updateRun(input, runId, () => next);
+      resolveSettled(next);
+      releaseState();
+    };
     const activeRun: ActiveRun = {
       runId,
       settled,
@@ -253,11 +273,16 @@ export class ScriptsRuntime {
       stopRequested: false,
       timedOut: false,
       kill: () => session.kill(),
+      settleReplaced: () => {
+        if (activeRun.timer) clearTimeout(activeRun.timer);
+        this.previewTracker.close(runKey);
+        settle({ status: 'cancelled', message: 'Replaced by a newer run' });
+      },
     };
     if (input.timeoutMs !== undefined) {
       activeRun.timer = setTimeout(() => {
         activeRun.timedOut = true;
-        this.logger.info?.(
+        this.logger.info(
           `script '${input.script}' timed out after ${input.timeoutMs}ms — killing`,
           { workspacePath: input.workspacePath }
         );
@@ -265,22 +290,7 @@ export class ScriptsRuntime {
       }, input.timeoutMs);
     }
     this.active.set(runKey, activeRun);
-
-    const initial: ScriptRunState = {
-      runId,
-      script: input.script,
-      provenance: input.provenance,
-      status: 'running',
-      startedAt: this.now(),
-      pid: session.getPid(),
-      outputTail: '',
-    };
-    this.runStates({ workspacePath: this.workspaceStateKey(input.workspacePath) }).update(
-      (previous) => ({
-        ...previous,
-        [input.script]: initial,
-      })
-    );
+    this.runStates(identity).update((previous) => ({ ...previous, [input.script]: initial }));
     return ok(initial);
   }
 
@@ -341,8 +351,7 @@ export class ScriptsRuntime {
     this.registry.killAll();
     this.active.clear();
     this.logs.clear();
-    for (const source of this.previewSources.values()) source.dispose();
-    this.previewSources.clear();
+    this.previewTracker.dispose();
     void this.runsHost.dispose();
     void this.devServersHost.dispose();
     void this.runStates.dispose();
@@ -382,94 +391,9 @@ export class ScriptsRuntime {
     return log;
   }
 
-  /** Same detection interactive terminals get: URLs in run output become dev servers. */
-  private previewSourceFor(key: ScriptRunKey): PreviewSource {
-    const runKey = runKeyFor(key, this.pathProfile);
-    const existing = this.previewSources.get(runKey);
-    if (existing) return existing;
-
-    const dataHandlers: Array<(chunk: string) => void> = [];
-    const exitHandlers: Array<() => void> = [];
-    const stopDetector = wireTerminalUrlDetector({
-      pty: {
-        onData(handler) {
-          dataHandlers.push(handler);
-        },
-        onExit(handler) {
-          exitHandlers.push(handler);
-        },
-      },
-      ...(this.portProbe ? { portProbe: this.portProbe } : {}),
-      onDetected: (server) => this.upsertDevServer(runKey, key, server),
-      onSourceClosed: (event) => {
-        if (event.reason === 'local-probe-failed') {
-          this.devServersList.update((previous) =>
-            omitKey(previous, devServerKeyFor(runKey, event.server))
-          );
-        } else {
-          this.pruneDevServers(runKey);
-        }
-      },
-    });
-
-    const source: PreviewSource = {
-      emitData(chunk) {
-        for (const handler of dataHandlers) handler(chunk);
-      },
-      emitExit() {
-        for (const handler of exitHandlers) handler();
-      },
-      dispose: stopDetector,
-    };
-    this.previewSources.set(runKey, source);
-    return source;
-  }
-
-  private closePreviewSource(runKey: string): void {
-    const source = this.previewSources.get(runKey);
-    if (source) {
-      source.emitExit();
-      source.dispose();
-      this.previewSources.delete(runKey);
-    }
-    this.pruneDevServers(runKey);
-  }
-
-  private upsertDevServer(runKey: string, key: ScriptRunKey, server: DetectedPreviewUrl): void {
-    const record: ScriptDevServer = {
-      key,
-      protocol: server.protocol,
-      host: server.host,
-      port: server.port,
-      urlPath: server.urlPath,
-      detectedAt: this.now(),
-    };
-    this.devServersList.update((previous) => ({
-      ...previous,
-      [devServerKeyFor(runKey, server)]: record,
-    }));
-  }
-
-  private pruneDevServers(runKey: string): void {
-    const prefix = `${runKey}:`;
-    this.devServersList.update((previous) =>
-      Object.fromEntries(Object.entries(previous).filter(([id]) => !id.startsWith(prefix)))
-    );
-  }
-
   private workspaceStateKey(workspacePath: string): string {
     return nativePathIdentityKey(workspacePath, this.pathProfile);
   }
-}
-
-function devServerKeyFor(runKey: string, server: DetectedPreviewUrl): string {
-  return `${runKey}:${server.protocol}:${server.port}`;
-}
-
-function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
-  if (!(key in record)) return record;
-  const { [key]: _removed, ...rest } = record;
-  return rest;
 }
 
 function runKeyFor(key: ScriptRunKey, profile: PathProfile): string {

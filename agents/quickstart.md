@@ -3,7 +3,7 @@
 ## Toolchain
 
 - Only prerequisite: any `pnpm` on PATH. The root `package.json` pins
-  `packageManager: pnpm@10.28.2` and `devEngines.runtime` node `24.14.0` with
+  `packageManager: pnpm@10.28.2` and `devEngines.runtime` node `24.15.0` with
   `onFail: "download"`, so `pnpm install` provisions the pinned pnpm and Node
   itself (no nvm or corepack needed).
 - Optional: the committed `mise.toml` pins node + pnpm for mise users; `.nvmrc`
@@ -18,6 +18,7 @@ aggregates that run through Nx in dependency order):
 ```bash
 pnpm run dev
 pnpm run dev:main
+pnpm run build:main   # required once before renderer-only watch
 pnpm run dev:renderer
 pnpm run build
 pnpm run rebuild
@@ -38,4 +39,6 @@ pnpm run test
 ## Important Notes
 
 - After native dependency changes (`better-sqlite3`, `node-pty`), run `pnpm run rebuild`.
+- `pnpm run dev:renderer` assumes the main-process bundle already exists. Run `pnpm run build:main`
+  first when starting renderer-only development from a clean checkout.
 - There are no pre-commit hooks; run the validation commands before opening or merging a PR.

@@ -177,6 +177,30 @@ describe('message content visibility', () => {
     expect(card.getBoundingClientRect().height).toBeGreaterThan(54);
   });
 
+  it('keeps selected user prose mounted and ignores selections outside the card', async () => {
+    const h = mount([turn('Select this prompt. '.repeat(80))]);
+    await paint();
+    const card = h.host.querySelector<HTMLElement>('[data-chat-canvas] [data-user-card]')!;
+    const block = prose(card)[0];
+    const selection = document.getSelection()!;
+    selection.selectAllChildren(block);
+    const selected = selection.toString();
+    expect(selected).toContain('Select this prompt');
+    card.click();
+    await paint();
+    expect(h.state.expandedUserId.get()).toBeNull();
+    expect(block.isConnected).toBe(true);
+    expect(selection.toString()).toBe(selected);
+
+    const other = document.createElement('span');
+    other.textContent = 'Elsewhere';
+    h.host.append(other);
+    selection.selectAllChildren(other);
+    expect(selection.toString()).toBe('Elsewhere');
+    card.click();
+    await expect.poll(() => card.offsetHeight).toBeGreaterThan(120);
+  });
+
   it('lets long tagged content expand and scroll to its final line', async () => {
     const text = [
       '<task-notification>',
@@ -201,6 +225,23 @@ describe('message content visibility', () => {
     const cardRect = card.getBoundingClientRect();
     expect(lineRect.top).toBeGreaterThanOrEqual(cardRect.top);
     expect(lineRect.bottom).toBeLessThanOrEqual(cardRect.bottom);
+  });
+
+  it('strikethrough text is drawn with a line through', async () => {
+    const text = 'keep ~~old~~ and [~~gone~~](https://example.com/)\n\n# ~~title~~';
+    const h = mount([turn(text, 'assistant')]);
+    await paint();
+    const decoration = (content: string) => {
+      const fragment = prose(h.host)
+        .flatMap((block) => Array.from(block.querySelectorAll('span, a')))
+        .find((el) => el.childElementCount === 0 && el.textContent?.trim() === content);
+      expect(fragment, content).toBeDefined();
+      return getComputedStyle(fragment!).textDecorationLine;
+    };
+    expect(decoration('keep')).toBe('none');
+    expect(decoration('old')).toBe('line-through');
+    expect(decoration('gone')).toBe('underline line-through');
+    expect(decoration('title')).toBe('line-through');
   });
 
   it('keeps an attachment-only user message visible without inventing prose', async () => {

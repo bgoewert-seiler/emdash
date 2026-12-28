@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getWindowsEnvValue } from '#primitives/agent-env/api';
+import { isFullyQualifiedWindowsPath as isQualifiedWindowsPath } from '#primitives/exec/node';
 import {
   isRuntimeTerminalShellId,
   terminalCommandArgs,
@@ -51,9 +52,17 @@ function readDirNames(dirPath: string): string[] {
 
 function pathDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
   const rawPath = platform === 'win32' ? (getWindowsEnvValue(env, 'PATH') ?? '') : (env.PATH ?? '');
-  return rawPath
+  const dirs = rawPath
     .split(platform === 'win32' ? path.win32.delimiter : path.posix.delimiter)
+    .map((dir) => stripWindowsQuotes(dir.trim()))
     .filter(Boolean);
+  return platform === 'win32' ? dirs.filter(isQualifiedWindowsPath) : dirs;
+}
+
+function stripWindowsQuotes(value: string): string {
+  return value.length >= 2 && value.startsWith('"') && value.endsWith('"')
+    ? value.slice(1, -1)
+    : value;
 }
 
 function windowsPathExts(env: NodeJS.ProcessEnv): string[] {
@@ -73,7 +82,13 @@ function findOnPath(
   isAllowed: (candidate: string) => boolean = () => true
 ): string | undefined {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  if (pathApi.isAbsolute(shell) && isAllowed(shell) && fileExists(shell)) return shell;
+  if (
+    pathApi.isAbsolute(shell) &&
+    (platform !== 'win32' || isQualifiedWindowsPath(shell)) &&
+    isAllowed(shell) &&
+    fileExists(shell)
+  )
+    return shell;
 
   for (const dir of pathDirs(env, platform)) {
     const candidate = pathApi.join(dir, shell);
@@ -148,9 +163,10 @@ function windowsSystemCommand(
   fileExists: FileExists = isExecutable
 ): string | undefined {
   const systemRoot = getWindowsEnvValue(env, 'SystemRoot') ?? getWindowsEnvValue(env, 'windir');
-  const systemCandidate = systemRoot
-    ? path.win32.join(systemRoot, 'System32', executable)
-    : undefined;
+  const systemCandidate =
+    systemRoot && isQualifiedWindowsPath(systemRoot)
+      ? path.win32.join(systemRoot, 'System32', executable)
+      : undefined;
   return firstExisting(systemCandidate ? [systemCandidate] : [], fileExists);
 }
 
@@ -212,7 +228,10 @@ function shellLabelFromExecutable(executable: string, fallback: RuntimeTerminalS
 
 function localDefaultShell(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {
   if (platform === 'win32') {
-    return getWindowsEnvValue(env, 'ComSpec') || 'C:\\Windows\\System32\\cmd.exe';
+    const comSpec = getWindowsEnvValue(env, 'ComSpec');
+    return comSpec && isQualifiedWindowsPath(stripWindowsQuotes(comSpec))
+      ? stripWindowsQuotes(comSpec)
+      : 'C:\\Windows\\System32\\cmd.exe';
   }
   return env.SHELL ?? (platform === 'darwin' ? '/bin/zsh' : '/bin/bash');
 }
@@ -226,7 +245,7 @@ function resolveLocalExplicitShell(
 ): string | undefined {
   if (platform === 'win32') {
     if (shell === 'cmd') {
-      return getWindowsEnvValue(env, 'ComSpec') || 'C:\\Windows\\System32\\cmd.exe';
+      return localDefaultShell(platform, env);
     }
     if (shell === 'powershell') return findOnPath('powershell.exe', env, platform, fileExists);
     if (shell === 'pwsh') return findLatestWindowsPwsh(env, fileExists, readDirs);
@@ -248,8 +267,6 @@ function explicitShellLabel(shell: TerminalShellId, platform: NodeJS.Platform): 
       return 'Git Bash';
     case 'powershell':
       return 'PowerShell';
-    case 'pwsh':
-      return 'PowerShell 7';
     case 'wsl':
       return 'WSL';
     default:
@@ -262,16 +279,12 @@ function buildProfile({
   resolvedShellId,
   executable,
   resolvedFromSystem,
-  capturedEnv,
-  remotePathLookup,
   shellForArgs = resolvedShellId,
 }: {
   id: RuntimeTerminalShellId | 'target-default';
   resolvedShellId: RuntimeTerminalShellId;
   executable: string;
   resolvedFromSystem: boolean;
-  capturedEnv?: Record<string, string>;
-  remotePathLookup?: boolean;
   shellForArgs?: string;
 }): ResolvedShellProfile {
   const family = terminalShellFamily(shellForArgs);
@@ -285,8 +298,6 @@ function buildProfile({
     interactiveArgs: terminalInteractiveShellArgs(shellForArgs),
     commandArgs: terminalCommandArgs(shellForArgs),
     envCaptureArgs: terminalEnvCaptureArgs(shellForArgs),
-    capturedEnv,
-    remotePathLookup,
   };
 }
 
@@ -325,28 +336,19 @@ export async function resolveTerminalShell({
   });
 }
 
-export async function resolveTerminalShellWithSystemFallback({
+async function resolveTerminalShellWithSystemFallback({
   intent,
-  platform = process.platform,
   env = process.env,
-  fileExists,
-  readDirNames: readDirs,
   onFallback,
 }: {
   intent: TerminalShellId;
-  platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
-  fileExists?: FileExists;
-  readDirNames?: ReadDirNames;
   onFallback?: (error: ShellUnavailableError) => void;
 }): Promise<ResolvedShellProfile> {
   try {
     return await resolveTerminalShell({
       intent,
-      platform,
       env,
-      fileExists,
-      readDirNames: readDirs,
     });
   } catch (error) {
     if (intent === 'system' || !(error instanceof ShellUnavailableError)) {
@@ -355,10 +357,7 @@ export async function resolveTerminalShellWithSystemFallback({
     onFallback?.(error);
     return await resolveTerminalShell({
       intent: 'system',
-      platform,
       env,
-      fileExists,
-      readDirNames: readDirs,
     });
   }
 }
@@ -424,32 +423,22 @@ function sortShellAvailability(entries: TerminalShellAvailability[]): TerminalSh
  */
 export function createNodeTerminalShellResolver(
   options: {
-    platform?: NodeJS.Platform;
     env?: NodeJS.ProcessEnv;
-    fileExists?: FileExists;
-    readDirNames?: ReadDirNames;
   } = {}
 ): TerminalShellResolver {
-  const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   return {
     resolveWithSystemFallback: ({ intent, onFallback }) =>
       resolveTerminalShellWithSystemFallback({
         intent,
-        platform,
         env,
-        fileExists: options.fileExists,
-        readDirNames: options.readDirNames,
         onFallback: onFallback
           ? (error) => onFallback({ shell: error.shell, message: error.message })
           : undefined,
       }),
     getAvailability: () =>
       getLocalTerminalShellAvailability({
-        platform,
         env,
-        fileExists: options.fileExists,
-        readDirNames: options.readDirNames,
       }),
   };
 }

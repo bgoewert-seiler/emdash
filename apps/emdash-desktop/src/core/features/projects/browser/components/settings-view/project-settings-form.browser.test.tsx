@@ -102,6 +102,8 @@ async function renderForm(
         save={vi.fn()}
         writeConfigToRepo={vi.fn()}
         migrateProjectConfig={vi.fn()}
+        approveTeamConfig={vi.fn()}
+        revokeTeamConfigApproval={vi.fn()}
       />
     );
   });

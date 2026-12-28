@@ -155,7 +155,7 @@ The wire contract is versioned with a single [semver](https://semver.org) string
 [`packages/core/src/workspace-server/versions/index.ts`](../../packages/core/src/workspace-server/versions/index.ts):
 
 ```ts
-export const PROTOCOL_VERSION = '13.4.0';
+export const PROTOCOL_VERSION = '13.8.0';
 ```
 
 ### What each component means
@@ -311,6 +311,38 @@ Minors in protocol 13, and what each introduced:
   still-queued prompt. The desktop checks the current channel before either operation. A mixed
   select catalog is sent as groups for 13.3 readers. The picker unwraps only groups marked
   `ungrouped: true`, leaving provider groups, order and choice values intact.
+- **13.5** adds optional `source` to `conversations.rename`. An explicit ACP `manual`
+  rename protects the conversation title from `provider` projections at the host.
+  Below 13.5 the desktop omits the field on the current channel. Untagged writes
+  remain unconditional and clear protection, so every writer must support attribution.
+  Existing titles remain eligible. A downgraded host can overwrite the title. On upgrade
+  the private claim applies only if its digest still matches the stored title. An identical
+  legacy write cannot be distinguished from an unchanged title.
+
+- **13.6** adds optional `agentLinks` to catalog skills and an optional `notice` to
+  `agent-config.removeSkill`. These fields report agent-folder links and cleanup failures while
+  remaining compatible with 13.5 peers, which omit them. The
+  `workspaceRegistry.createWorktree` input also accepts an optional `untrusted` marker. Against a
+  13.5 server, a 13.6 client fails closed for `untrusted: true` and strips `untrusted: false`
+  before dispatching.
+- **13.7** adds `workspaceRegistry.approveTeamConfig` and `revokeTeamConfigApproval`, and an optional
+  `teamConfig` on the project config state (see
+  [Team Command Approval](./settings.md#team-command-approval)). A 13.7 server skips unapproved
+  `.emdash.json` commands for every client, so a 13.6 desktop simply does not run them. Older servers
+  run them without asking. Against one, the desktop reads the project config before `activateWorkspace`,
+  `runScript`, `deactivateWorkspace`, `deleteWorkspace` and `deleteWorktree`, refuses the call if it
+  would run team commands, and replaces a team `shellSetup` with the host default for new sessions.
+  The refusal is a thrown `CONTRACT_MISMATCH`: callers that return a `Result` map it to a typed error
+  (`isContractMismatch`), and the deletion sweep records it as a terminal stop until the user retries.
+  Projects without team commands are unaffected. Two limits remain on servers below 13.7: the file can
+  change between that read and the call, and automations scheduled on the server activate workspaces
+  without the desktop. Updating the server closes both.
+  Terminal and TUI starts still accept a `shellSetup` from the client; the desktop passes the value the
+  same host's registry already gated.
+- **13.8** adds optional `branch` to `workspaceRegistry.deleteWorktree`: the branch the desktop
+  created the worktree with, for records that do not store it. A 13.8 server deletes only the branch
+  the worktree was created with. Older servers delete whichever is checked out, so against them the
+  desktop removes the worktree and keeps every branch.
 
 A server below 13.3 ignores the optional environment fields and cannot serve the two 13.3
 procedures; against it the Settings → MCP list fails to load. The first release with protocol 13

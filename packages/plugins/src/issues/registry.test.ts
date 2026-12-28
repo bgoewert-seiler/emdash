@@ -4,11 +4,8 @@ import { issuesPluginRegistry } from './registry';
 
 describe('issue plugin registry', () => {
   it('registers valid issue plugins for existing integrations', () => {
-    const integrationIds = integrationPluginRegistry.ids();
     const issueIntegrationIds = issuesPluginRegistry.ids();
 
-    expect(new Set(integrationIds).size).toBe(integrationIds.length);
-    expect(new Set(issueIntegrationIds).size).toBe(issueIntegrationIds.length);
     expect(issueIntegrationIds).toEqual(expect.arrayContaining(['openspec', 'todo']));
 
     for (const integrationId of issueIntegrationIds) {

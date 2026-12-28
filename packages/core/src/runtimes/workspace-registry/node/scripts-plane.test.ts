@@ -1,3 +1,4 @@
+import { ok } from '@emdash/shared';
 import { deferred } from '@emdash/shared/testing';
 import { createController } from '@emdash/wire/rpc';
 import { cell, expose, family, type Cell } from '@emdash/wire/state';
@@ -6,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // oxlint-disable-next-line emdash/core-module-boundaries -- the registry sequences lifecycle scripts through the scripts runtime (activation-scripts-via-terminals spec); the contract has no services-level home yet
 import { scriptsContract } from '#runtimes/scripts/api';
 // oxlint-disable-next-line emdash/core-module-boundaries -- see above
-import type { ScriptRuns, ScriptRunState } from '#runtimes/scripts/api';
+import type { ScriptRuns, ScriptRunState, StopScriptRunInput } from '#runtimes/scripts/api';
+import { eventually } from './registry-test-support';
 import {
   createScriptsPlaneRunner,
   ScriptRunsObserver,
@@ -16,19 +18,6 @@ import {
 // Unit tests for the observation seam: the observer surfaces run transitions exactly
 // once, and a run vanishing from the model without settling (a scripts worker
 // restart) surfaces as a synthetic cancelled transition.
-
-async function eventually(assertion: () => void, timeoutMs = 5_000): Promise<void> {
-  const started = Date.now();
-  for (;;) {
-    try {
-      assertion();
-      return;
-    } catch (error) {
-      if (Date.now() - started > timeoutMs) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-}
 
 function run(partial: Partial<ScriptRunState> & Pick<ScriptRunState, 'runId'>): ScriptRunState {
   return {
@@ -154,6 +143,24 @@ describe('ScriptRunsObserver', () => {
     expect(seen[0]?.status).toBe('succeeded');
   });
 
+  it('a failed run write is retried and does not poison refresh', async () => {
+    observer.dispose();
+    let attempts = 0;
+    observer = new ScriptRunsObserver({
+      client: wire.client,
+      onRun: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('temporary write failure');
+      },
+    });
+    const observed = run({ runId: 'r1', status: 'succeeded', finishedAt: 2 });
+
+    await expect(observer.settle('/ws/a', observed)).rejects.toThrow('temporary write failure');
+    await expect(observer.settle('/ws/a', observed)).resolves.toBeUndefined();
+    await expect(observer.refresh('/ws/a')).resolves.toMatchObject({});
+    expect(attempts).toBe(2);
+  });
+
   it('a settled run vanishing from the model is not a cancellation', async () => {
     observer.sync(new Set(['/ws/a']));
     states({ workspacePath: '/ws/a' }).update(() => ({
@@ -202,9 +209,104 @@ describe('createScriptsPlaneRunner', () => {
       command: 'pnpm install',
       shellSetup: '',
       env: {},
-    } as never);
+    });
 
     expect(outcome).toMatchObject({ status: 'cancelled' });
     expect(wait).not.toHaveBeenCalled();
+  });
+
+  describe('over a wire connection', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** A scripts wire whose run settles only when the test finishes it, or on stop. */
+    function slowScriptsWire() {
+      const settled = deferred<ScriptRunState>();
+      const stop = vi.fn(async (input: StopScriptRunInput) => {
+        settled.resolve(run({ runId: 'r1', script: input.script, status: 'cancelled' }));
+        return ok(undefined);
+      });
+      const unused = () => {
+        throw new Error('not exercised by these tests');
+      };
+      const wire = createTestWire(
+        scriptsContract,
+        createController(scriptsContract, {
+          runs: expose(scriptsContract.runs, { current: cell<ScriptRuns>({}) }),
+          devServers: expose(scriptsContract.devServers, { list: cell({}) }),
+          output: unused,
+          start: async (input) => ok(run({ runId: 'r1', script: input.script })),
+          wait: async () => ok(await settled.promise),
+          stop,
+          sendInput: unused,
+          resize: unused,
+        })
+      );
+      const runner = createScriptsPlaneRunner({
+        client: wire.client,
+        factsFor: async () => ({ workspaceId: 'ws-1' }),
+      });
+      return { wire, runner, stop, finish: (state: ScriptRunState) => settled.resolve(state) };
+    }
+
+    it('keeps waiting on a script that runs past the default call deadline', async () => {
+      const scripts = slowScriptsWire();
+      try {
+        const outcome = scripts.runner.run({
+          id: 'setup',
+          cwd: '/work/task',
+          command: 'pnpm install',
+          shellSetup: '',
+          env: {},
+        });
+        let early: unknown = 'pending';
+        void outcome.then(
+          (value) => (early = value),
+          (error: unknown) => (early = error)
+        );
+
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(early).toBe('pending');
+
+        scripts.finish(run({ runId: 'r1', status: 'succeeded', finishedAt: 2 }));
+        await expect(outcome).resolves.toMatchObject({ status: 'succeeded' });
+      } finally {
+        await scripts.wire.dispose();
+      }
+    });
+
+    it('still stops a long-running script when the caller aborts', async () => {
+      const scripts = slowScriptsWire();
+      try {
+        const controller = new AbortController();
+        const outcome = scripts.runner.run({
+          id: 'run',
+          cwd: '/work/task',
+          command: 'pnpm dev',
+          shellSetup: '',
+          env: {},
+          signal: controller.signal,
+        });
+        void outcome.catch(() => undefined);
+
+        await vi.advanceTimersByTimeAsync(31_000);
+        controller.abort();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(scripts.stop).toHaveBeenCalledTimes(1);
+        expect(scripts.stop.mock.calls[0]?.[0]).toEqual({
+          workspacePath: '/work/task',
+          script: 'run',
+        });
+        await expect(outcome).resolves.toMatchObject({ status: 'cancelled' });
+      } finally {
+        await scripts.wire.dispose();
+      }
+    });
   });
 });

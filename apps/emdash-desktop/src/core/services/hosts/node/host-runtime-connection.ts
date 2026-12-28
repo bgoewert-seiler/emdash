@@ -1,3 +1,4 @@
+import { runsTeamCommands } from '@emdash/core/primitives/emdash-config/api';
 import { workspaceWireContract, type WireInitializeResult } from '@emdash/core/workspace-server';
 import type { Unsubscribe } from '@emdash/shared';
 import type { Scope } from '@emdash/shared/concurrency';
@@ -42,6 +43,29 @@ export type HostRuntimeConnectionOptions = {
  */
 export type HealthSample = 'answered' | 'unanswered';
 
+/** Registry verbs that make the Host run lifecycle scripts. */
+const LIFECYCLE_SCRIPT_VERBS: ReadonlySet<string> = new Set([
+  'workspaceRegistry.activateWorkspace',
+  'workspaceRegistry.runScript',
+  'workspaceRegistry.deactivateWorkspace',
+  'workspaceRegistry.deleteWorkspace',
+  'workspaceRegistry.deleteWorktree',
+]);
+const TEARDOWN_VERBS: ReadonlySet<string> = new Set([
+  'workspaceRegistry.deactivateWorkspace',
+  'workspaceRegistry.deleteWorkspace',
+  'workspaceRegistry.deleteWorktree',
+]);
+
+/** Before 13.8 a Host deletes whichever branch is checked out, so it is never asked to. */
+function keepBranches(path: string, input: unknown): unknown {
+  if (path !== 'workspaceRegistry.deleteWorktree' || !input || typeof input !== 'object') {
+    return input;
+  }
+  const { branch: _branch, ...compatible } = input as Record<string, unknown>;
+  return { ...compatible, deleteBranch: false };
+}
+
 type ObservedChannel = {
   generation: number;
   evidence: ChannelLivenessEvidence;
@@ -54,9 +78,8 @@ type ObservedChannel = {
  * Owns Wire resources and single attempts. Recovery policy belongs to the supervisor.
  *
  * Each installed physical channel is observed directly, before the replaceable wrapper, with its
- * own liveness evidence (ADR 0008). A second channel to the Host (PR #3448's interactive lane)
- * must be observed the same way and stay under the supervisor; rebasing #3448 by taking its
- * `HostRuntimeConnection` wholesale would remove this liveness policy.
+ * own liveness evidence (ADR 0008). Any second channel to the Host must be observed the same way
+ * and stay under the supervisor.
  */
 export class HostRuntimeConnection {
   readonly connection: Connection;
@@ -84,10 +107,48 @@ export class HostRuntimeConnection {
     });
     this.connection = {
       ...connection,
-      call: (path, input, options) => {
+      call: (path, requested, options) => {
         // Check the installed channel immediately before dispatch, including on broker
         // rebind. A handshake cached in a chat tab can outlive the daemon it described.
         const peer = this.currentHandshake;
+        const input = peer && peer.agreedMinor < 8 ? keepBranches(path, requested) : requested;
+        if (peer && peer.agreedMinor < 7 && LIFECYCLE_SCRIPT_VERBS.has(path)) {
+          return this.refuseTeamCommands(connection, path, input, options?.signal).then(() =>
+            connection.call(path, input, options)
+          );
+        }
+        if (
+          peer &&
+          peer.agreedMinor < 6 &&
+          path === 'workspaceRegistry.createWorktree' &&
+          input &&
+          typeof input === 'object' &&
+          'untrusted' in input
+        ) {
+          if (input.untrusted === true) {
+            return Promise.reject(
+              new WireError(
+                'CONTRACT_MISMATCH',
+                'Update this machine’s workspace server before checking out fork pull requests.',
+                { delivery: 'not-sent' }
+              )
+            );
+          }
+          const { untrusted: _untrusted, ...compatible } = input;
+          return connection.call(path, compatible, options);
+        }
+        if (
+          peer &&
+          peer.agreedMinor < 5 &&
+          path === 'conversations.rename' &&
+          input &&
+          typeof input === 'object' &&
+          'source' in input
+        ) {
+          // Legacy hosts only support unconditional renames. Never retry a sent request.
+          const { source: _source, ...legacy } = input;
+          return connection.call(path, legacy, options);
+        }
         if (peer && peer.agreedMinor < 4) {
           if (
             path === 'acp.cancelTurn' &&
@@ -130,6 +191,37 @@ export class HostRuntimeConnection {
     this.scope.add(() => this.connection.dispose());
   }
 
+  /**
+   * Hosts below 13.7 run `.emdash.json` commands without approval, so calls that would run
+   * them are refused. The config is read before every call and any failure to read it rejects.
+   * Limitation: such a Host can still pick up an edit between this read and the call.
+   */
+  private async refuseTeamCommands(
+    connection: Connection,
+    path: string,
+    input: unknown,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    const { workspaceId } = input as { workspaceId: string };
+    const config = await client(
+      workspaceWireContract,
+      connection
+    ).workspaceRegistry.getProjectConfig({ workspaceId }, { signal });
+    // The Host resolves its own scripts the same way: without a config it runs none.
+    if (!config.success) return;
+    const { resolved } = config.data;
+    if (TEARDOWN_VERBS.has(path) && !resolved.teardown?.value.trim()) return;
+    const relevant = TEARDOWN_VERBS.has(path)
+      ? { ...resolved, prepare: undefined, setup: undefined, run: undefined }
+      : resolved;
+    if (!runsTeamCommands(relevant)) return;
+    throw new WireError(
+      'CONTRACT_MISMATCH',
+      'Update this machine’s workspace server. This project’s .emdash.json defines commands, and the installed version cannot ask for approval before running them.',
+      { delivery: 'not-sent' }
+    );
+  }
+
   /** A transport is installed; this is not a claim of fresh responsiveness. */
   get connected(): boolean {
     return this.transport.connected;
@@ -160,10 +252,7 @@ export class HostRuntimeConnection {
       candidate = opened;
       const handshake = await runWithTimeout(
         (inner) =>
-          waitWithSignal(
-            initializeWorkspaceServerTransport(opened, undefined, this.options.client),
-            inner
-          ),
+          waitWithSignal(initializeWorkspaceServerTransport(opened, this.options.client), inner),
         { signal, clock: this.options.clock, timeoutMs: this.options.initializeTimeoutMs }
       );
       signal.throwIfAborted();

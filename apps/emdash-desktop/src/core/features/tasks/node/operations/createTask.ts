@@ -5,6 +5,7 @@ import { compileWorktreePayload } from '@emdash/core/runtimes/workspace-registry
 import { err, ok, type Result } from '@emdash/shared';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { conversationWireEvents } from '@core/features/conversations/api/node';
+import { conversationEvents } from '@core/features/conversations/api/node/conversation-events';
 import {
   buildHostConversationCreateInput,
   compensateHostConversationRecord,
@@ -58,8 +59,6 @@ import type {
   WorkspaceInsert,
 } from '@core/services/app-db/node/schema';
 
-type ConvInsert = ConversationInsert;
-
 export interface PreparedCreateTask {
   params: CreateTaskParams;
   initialStatus: TaskLifecycleStatus;
@@ -67,7 +66,7 @@ export interface PreparedCreateTask {
   workspaceId: string;
   newWorkspaceValues: WorkspaceInsert | null;
   registryCreate?: RegistryWorktreeSpec;
-  convInsert: ConvInsert | undefined;
+  convInsert: ConversationInsert | undefined;
   hostConversationInput: CreateConversationInput | undefined;
 }
 
@@ -123,10 +122,9 @@ export async function prepareCreateTask(
   const branchName = gitPlan?.branch;
   // Tombstone-aware creation admission (ADR 0006, spec §4): a pending deletion
   // tombstone on the target workspace or its branch refuses creation — a data check
-  // against the mirror, the successor to the retired claim-conflict preflight.
-  // Recreating waits for sweep convergence or the user's untrack. The requested
-  // worktree path gets the symmetric check inside the allocator below, which refuses
-  // tombstone-pending paths instead of suffixing past them.
+  // against the mirror. Recreating waits for sweep convergence or the user's untrack.
+  // The requested worktree path gets the symmetric check inside the allocator below,
+  // which refuses tombstone-pending paths instead of suffixing past them.
   const isRemoteHost = project.host.type === 'remote';
   const tombstoneConflict = findWorkspaceTombstoneConflict(
     db,
@@ -136,7 +134,7 @@ export async function prepareCreateTask(
           kind: 'placement',
           location: isRemoteHost ? 'remote' : 'local',
           sshConnectionId: isRemoteHost ? project.host.id : null,
-          branch: branchName ?? undefined,
+          branch: branchName,
         }
   );
   if (tombstoneConflict) {
@@ -247,11 +245,12 @@ export async function prepareCreateTask(
       path: workspacePath,
       preservePatterns: compiled.preservePatterns,
       ...(gitPlan.publish !== undefined && { publish: gitPlan.publish }),
+      ...(gitPlan.untrusted !== undefined && { untrusted: gitPlan.untrusted }),
       ...(gitPlan.gitSetup !== undefined && { gitSetup: gitPlan.gitSetup }),
     };
   }
 
-  let convInsert: ConvInsert | undefined;
+  let convInsert: ConversationInsert | undefined;
   let hostConversationInput: CreateConversationInput | undefined;
   if (params.taskConfig.initialConversation) {
     const ic = params.taskConfig.initialConversation;
@@ -390,6 +389,7 @@ export function finalizeCreateTask(
   if (convRow) {
     initialConversation = mapConversationRowToConversation(convRow) ?? undefined;
     if (initialConversation) {
+      conversationEvents._emit('conversation:created', initialConversation);
       conversationWireEvents.emit(undefined, {
         type: 'created',
         conversation: initialConversation,

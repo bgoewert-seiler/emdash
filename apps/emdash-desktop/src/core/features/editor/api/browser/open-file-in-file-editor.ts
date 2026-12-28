@@ -13,6 +13,8 @@ import {
   hostFileRefFromNativePath,
   hostPathFromNative,
   nativePathFromHost,
+  portablePath,
+  resolveRelativePath,
 } from '@core/primitives/desktop-runtime/api';
 import { log } from '@core/primitives/logging/browser/logger';
 
@@ -26,11 +28,15 @@ import { log } from '@core/primitives/logging/browser/logger';
 function resolveTaskFileRef(
   workspacePath: string,
   sshConnectionId: string | undefined,
-  filePath: string
+  filePath: string,
+  literalBackslash?: true
 ): HostFileRef | null {
   try {
     const root = hostPathFromNative(workspacePath);
-    const resolved = absoluteRuntimePath(root, filePath);
+    const resolved =
+      literalBackslash && root.root.kind === 'posix'
+        ? resolveRelativePath(root, portablePath(filePath))
+        : absoluteRuntimePath(root, filePath);
     return hostFileRefFromNativePath(nativePathFromHost(resolved), sshConnectionId);
   } catch {
     return null;
@@ -39,22 +45,27 @@ function resolveTaskFileRef(
 
 /**
  * Thin adapter over the {@link openFile} seam for callers that carry task ids
- * and possibly-relative paths (chat links, command palette). Pure resolution +
- * open: no existence precheck — a link to a missing file opens a tab showing
- * the store's not-found placeholder, which auto-recovers once the file is
- * created.
+ * and possibly-relative paths (file links in terminal and TUI-conversation
+ * output). Pure resolution + open: no existence precheck — a link to a missing
+ * file opens a tab showing the store's not-found placeholder, which
+ * auto-recovers once the file is created.
  */
 export async function openFileInTaskEditor(
   projectId: string,
   taskId: string,
   filePath: string,
-  options: { target?: 'active' | 'right'; line?: number } = {}
+  options: { target?: 'active' | 'right'; line?: number; literalBackslash?: true } = {}
 ): Promise<void> {
   const provisioned = asProvisioned(getTaskStore(projectId, taskId));
   if (!provisioned) return;
   const workspace = workspaceRegistry.get(provisioned.workspaceId);
   if (!workspace) return;
-  const ref = resolveTaskFileRef(workspace.path, workspace.sshConnectionId, filePath);
+  const ref = resolveTaskFileRef(
+    workspace.path,
+    workspace.sshConnectionId,
+    filePath,
+    options.literalBackslash
+  );
   if (ref === null) {
     log.warn('[openFileInTaskEditor] Unresolvable file path:', filePath);
     return;
@@ -88,7 +99,7 @@ export async function openFileInAdjacentPane(
   projectId: string,
   taskId: string,
   filePath: string,
-  options: { line?: number } = {}
+  options: { line?: number; literalBackslash?: true } = {}
 ): Promise<void> {
   return openFileInTaskEditor(projectId, taskId, filePath, { ...options, target: 'right' });
 }

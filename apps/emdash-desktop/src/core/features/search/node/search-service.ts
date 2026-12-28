@@ -14,7 +14,10 @@ import { type JobError, type JobInput, type JobProgress, type JobResult } from '
 import type Database from 'better-sqlite3';
 import { and, eq, isNull } from 'drizzle-orm';
 import { conversationEvents } from '@core/features/conversations/api/node/conversation-events';
-import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
+import {
+  conversationRegistryTable as conversations,
+  liveConversations,
+} from '@core/features/conversations/api/node/registry';
 import { projectEvents } from '@core/features/projects/api/node/project-events';
 import type { TaskService } from '@core/features/tasks/api/node/task-service';
 import {
@@ -42,7 +45,6 @@ type FtsRow = {
   task_id: string | null;
   title: string;
   keywords?: string;
-  rank: number;
 };
 
 type RecentTaskRow = {
@@ -89,7 +91,11 @@ export class SearchService {
 
   initialize(): void {
     this.deps.tasks.on('task:created', (task) => void this.upsertTaskWithBranch(task));
-    this.deps.tasks.on('task:updated', (task) => void this.upsertTaskWithBranch(task));
+    this.deps.tasks.on('task:updated', (task) => {
+      // An archived task can still be renamed, and stays out of the index.
+      if (task.archivedAt) this.removeByType('task', task.id);
+      else void this.upsertTaskWithBranch(task);
+    });
     this.deps.tasks.on('task:archived', (taskId) => this.removeByType('task', taskId));
     this.deps.tasks.on('task:deleted', (taskId) => this.removeByType('task', taskId));
 
@@ -108,6 +114,15 @@ export class SearchService {
     );
 
     this.backfill();
+  }
+
+  /**
+   * Replaces the index with the current records. For bulk writes that emit no entity events,
+   * such as the legacy import, which clears and refills the live database after `initialize()`
+   * has run.
+   */
+  rebuildIndex(): void {
+    this.backfill({ replace: true });
   }
 
   async searchFiles(
@@ -208,9 +223,12 @@ export class SearchService {
         kind === 'conversation'
           ? this.deps.sqlite
               .prepare(
-                `SELECT item_type, item_id, project_id, task_id, title, keywords, 0 AS rank
+                `SELECT item_type, item_id, project_id, task_id, title, keywords
                  FROM search_index
                  WHERE item_type = ? AND task_id = ?
+                   AND item_id IN (
+                     SELECT id FROM conversations WHERE task_id = ? AND untracked_at IS NULL
+                   )
                    AND (title LIKE ? ESCAPE '\\' OR keywords LIKE ? ESCAPE '\\')
                    AND ${LIVE_PROJECT_FILTER}
                  ORDER BY CASE
@@ -224,6 +242,7 @@ export class SearchService {
               .all(
                 kind,
                 taskId,
+                taskId,
                 fuzzyPattern,
                 fuzzyPattern,
                 trimmed,
@@ -233,7 +252,7 @@ export class SearchService {
               )
           : this.deps.sqlite
               .prepare(
-                `SELECT item_type, item_id, project_id, task_id, title, keywords, 0 AS rank
+                `SELECT item_type, item_id, project_id, task_id, title, keywords
                  FROM search_index
                  WHERE item_type = ?
                    AND (title LIKE ? ESCAPE '\\' OR keywords LIKE ? ESCAPE '\\')
@@ -264,7 +283,6 @@ export class SearchService {
         taskId: row.task_id,
         title: row.title,
         subtitle: row.keywords ?? '',
-        score: row.rank,
       }));
     } catch (error) {
       log.warn('SearchService: palette entity query failed', {
@@ -306,7 +324,6 @@ export class SearchService {
       taskId: null,
       title: r.name,
       subtitle: '',
-      score: 0,
     }));
 
     if (context?.taskId) {
@@ -314,7 +331,7 @@ export class SearchService {
         .prepare(
           `SELECT c.id, c.title, c.project_id, c.task_id
            FROM conversations c
-           WHERE c.task_id = ?
+           WHERE c.task_id = ? AND c.untracked_at IS NULL
            ORDER BY c.last_session_activity_at DESC
            LIMIT 10`
         )
@@ -328,7 +345,6 @@ export class SearchService {
           taskId: r.task_id,
           title: r.title,
           subtitle: '',
-          score: 0,
         });
       }
     }
@@ -454,13 +470,13 @@ export class SearchService {
     }
   }
 
-  private backfill(): void {
+  private backfill({ replace = false } = {}): void {
     try {
       const count = (
         this.deps.sqlite.prepare(`SELECT count(*) as n FROM search_index`).get() as { n: number }
       ).n;
 
-      if (count > 0) return;
+      if (count > 0 && !replace) return;
 
       const allTasks = this.deps.db
         .select({
@@ -482,7 +498,11 @@ export class SearchService {
         .leftJoin(workspaces, eq(workspaces.id, projects.repositoryWorkspaceId))
         .where(isNull(projects.deletedAt))
         .all();
-      const allConversations = this.deps.db.select().from(conversations).all();
+      const allConversations = this.deps.db
+        .select()
+        .from(conversations)
+        .where(liveConversations())
+        .all();
 
       const upsertStmt = this.deps.sqlite.prepare(
         `INSERT INTO search_index(item_type, item_id, project_id, task_id, title, keywords)
@@ -490,6 +510,8 @@ export class SearchService {
       );
 
       this.deps.sqlite.transaction(() => {
+        // Deleted in the same transaction as the inserts, so a failed rebuild keeps the old rows.
+        if (replace) this.deps.sqlite.prepare(`DELETE FROM search_index`).run();
         for (const t of allTasks) {
           if (t.archivedAt) continue;
           const branchName = getProvisionedWorkspaceBranch({

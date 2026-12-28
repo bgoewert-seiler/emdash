@@ -1,5 +1,5 @@
-// Properties of stripMarkdown: over a markdown-heavy alphabet it equals the regex pipeline its
-// scanners document as their reference, and the result is one line with no outer whitespace.
+// Property of stripMarkdown: over a markdown-heavy alphabet it equals the regex pipeline its
+// scanners document as their reference.
 // No past fix is claimed here (the linear-growth fix 22e106fd45 is covered by the fixed growth
 // shapes in strip-markdown.test.ts).
 import fc from 'fast-check';
@@ -14,7 +14,6 @@ const referenceStripMarkdown = (text: string): string =>
   text
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/#{1,6}\s+/g, '')
     .replace(/`{3}[\s\S]*?`{3}/g, '')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -23,6 +22,7 @@ const referenceStripMarkdown = (text: string): string =>
     .replace(/^\s*[-*+]\s+/gm, '')
     .replace(/^\s*\d+\.\s+/gm, '')
     .replace(/^\s*>\s+/gm, '')
+    .replace(/^\s*#{1,6}\s+/gm, '')
     .replace(/\n+/g, ' ')
     .trim();
 
@@ -46,16 +46,6 @@ describe('stripMarkdown properties', () => {
     fc.assert(
       fc.property(fc.string({ unit: markdownUnit, maxLength: 40 }), (text) => {
         expect(stripMarkdown(text)).toBe(referenceStripMarkdown(text));
-      })
-    );
-  });
-
-  it('for every input over a markdown alphabet, the result has no newline and no outer space', () => {
-    fc.assert(
-      fc.property(fc.string({ unit: markdownUnit, maxLength: 40 }), (text) => {
-        const result = stripMarkdown(text);
-        expect(result).not.toContain('\n');
-        expect(result).toBe(result.trim());
       })
     );
   });

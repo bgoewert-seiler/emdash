@@ -1,8 +1,8 @@
+import { err, ok, type Result } from '@emdash/shared';
 import type { IExecutionContext } from '#primitives/exec/api';
-import type { HostElevation, Platform, ProbeResult } from '#primitives/host-dependencies/api';
+import type { HostElevation, Platform } from '#primitives/host-dependencies/api';
 
 const WHICH_TIMEOUT_MS = 5_000;
-const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const REALPATH_TIMEOUT_MS = 5_000;
 const ELEVATION_PROBE_TIMEOUT_MS = 5_000;
 
@@ -13,36 +13,28 @@ function targetPlatform(platform?: Platform): Platform {
   return 'linux';
 }
 
-/**
- * Resolves all absolute paths for a command binary in PATH order.
- * Uses `where` on Windows (which already lists all matches) and `which -a` on
- * macOS/Linux. Returns an empty array when the command is not found.
- *
- * The first entry is the PATH winner (same result as resolveCommandPath).
- */
-export async function resolveAllCommandPaths(
+/** Distinguish a completed miss from a failed lookup. */
+export async function probeCommandPaths(
   command: string,
-  ctx: IExecutionContext,
-  platform?: Platform
-): Promise<string[]> {
-  const plat = targetPlatform(platform);
+  ctx: Pick<IExecutionContext, 'exec'>,
+  platform?: Platform,
+  firstOnly = false
+): Promise<Result<string[], string>> {
+  const windows = targetPlatform(platform) === 'windows';
+  const file = windows ? 'where' : 'which';
+  const args = windows || firstOnly ? [command] : ['-a', command];
   try {
-    if (plat === 'windows') {
-      const { stdout } = await ctx.exec('where', [command], { timeout: WHICH_TIMEOUT_MS });
-      return stdout
+    const { stdout } = await ctx.exec(file, args, { timeout: WHICH_TIMEOUT_MS });
+    return ok(
+      stdout
         .trim()
         .split('\n')
         .map((s) => s.trim())
-        .filter(Boolean);
-    }
-    const { stdout } = await ctx.exec('which', ['-a', command], { timeout: WHICH_TIMEOUT_MS });
-    return stdout
-      .trim()
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-  } catch {
-    return [];
+        .filter(Boolean)
+    );
+  } catch (error) {
+    if (error instanceof Error && 'exitCode' in error && error.exitCode === 1) return ok([]);
+    return err(error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -53,10 +45,9 @@ export async function resolveAllCommandPaths(
  */
 export async function resolveCommandPath(
   command: string,
-  ctx: IExecutionContext,
-  platform?: Platform
+  ctx: Pick<IExecutionContext, 'exec'>
 ): Promise<string | null> {
-  const resolveCmd = targetPlatform(platform) === 'windows' ? 'where' : 'which';
+  const resolveCmd = targetPlatform() === 'windows' ? 'where' : 'which';
   try {
     const { stdout } = await ctx.exec(resolveCmd, [command], { timeout: WHICH_TIMEOUT_MS });
     const firstLine = stdout.trim().split('\n')[0]?.trim();
@@ -73,10 +64,9 @@ export async function resolveCommandPath(
  */
 export async function resolveRealpath(
   resolvedPath: string,
-  ctx: IExecutionContext,
-  platform?: Platform
+  ctx: Pick<IExecutionContext, 'exec'>
 ): Promise<string> {
-  if (targetPlatform(platform) === 'windows') return resolvedPath;
+  if (targetPlatform() === 'windows') return resolvedPath;
   try {
     const { stdout } = await ctx.exec('realpath', [resolvedPath], {
       timeout: REALPATH_TIMEOUT_MS,
@@ -89,41 +79,13 @@ export async function resolveRealpath(
 }
 
 /**
- * Runs `command args` and collects stdout/stderr up to a timeout.
- * Never throws — all failures are captured in the returned `ProbeResult`.
- */
-export async function runVersionProbe(
-  command: string,
-  resolvedPath: string | null,
-  args: string[],
-  ctx: IExecutionContext,
-  timeoutMs: number = VERSION_PROBE_TIMEOUT_MS
-): Promise<ProbeResult> {
-  const bin = resolvedPath ?? command;
-  try {
-    const { stdout, stderr } = await ctx.exec(bin, args, { timeout: timeoutMs });
-    return { command, path: resolvedPath, stdout, stderr, exitCode: 0, timedOut: false };
-  } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string; code?: number; killed?: boolean };
-    return {
-      command,
-      path: resolvedPath,
-      stdout: e.stdout ?? '',
-      stderr: e.stderr ?? '',
-      exitCode: e.code ?? null,
-      timedOut: !!e.killed,
-    };
-  }
-}
-
-/**
  * Probes how the current process can elevate non-interactively.
  *
  * - Windows: returns `null` (no non-interactive elevation model; unused today).
  * - POSIX: distinguishes root from passwordless sudo and unavailable elevation.
  */
 export async function probeHostElevation(
-  exec: IExecutionContext,
+  exec: Pick<IExecutionContext, 'exec'>,
   platform: NodeJS.Platform = process.platform
 ): Promise<HostElevation | null> {
   if (platform === 'win32') return null;

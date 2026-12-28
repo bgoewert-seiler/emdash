@@ -1,5 +1,5 @@
 import { Field, Label } from '@emdash/ui/react/primitives';
-import { CronPicker } from '@core/features/automations/browser/CronPicker';
+import { CronPicker } from '@core/features/automations/browser/CronPicker/CronPicker';
 import { ProjectSelector } from '@core/features/tasks/contributions/browser/project-selector';
 import { ConversationField } from '@core/features/tasks/contributions/browser/task-config/conversation-field';
 import { TaskConfigProvider } from '@core/features/tasks/contributions/browser/task-config/task-config-context';
@@ -11,9 +11,7 @@ import { StopWhenFinishedField } from './StopWhenFinishedField';
 
 interface AutomationSettingsFieldsProps {
   state: AutomationFormState;
-  cronError: string | null;
   onCronExprChange: (expr: string) => void;
-  onCronErrorClear: () => void;
   onPromptBlur?: () => void;
   error?: string | null;
   disabled?: boolean;
@@ -21,9 +19,7 @@ interface AutomationSettingsFieldsProps {
 
 export function AutomationSettingsFields({
   state,
-  cronError,
   onCronExprChange,
-  onCronErrorClear,
   onPromptBlur,
   error,
   disabled = false,
@@ -53,14 +49,7 @@ export function AutomationSettingsFields({
         </Field.Root>
         <Field.Root>
           <Label>Schedule</Label>
-          <CronPicker
-            value={cronExpr}
-            onChange={(nextCronExpr) => {
-              onCronExprChange(nextCronExpr);
-              onCronErrorClear();
-            }}
-          />
-          {cronError && <Field.Error match>{cronError}</Field.Error>}
+          <CronPicker value={cronExpr} onChange={onCronExprChange} />
         </Field.Root>
         <TaskStateProvider
           workspaceConfig={workspaceConfig}
@@ -102,7 +91,7 @@ export function AutomationSettingsFields({
         />
       </Field.Group>
 
-      {error && <p className="text-destructive text-xs">{error}</p>}
+      {error && <p className="text-xs text-destructive">{error}</p>}
     </fieldset>
   );
 }

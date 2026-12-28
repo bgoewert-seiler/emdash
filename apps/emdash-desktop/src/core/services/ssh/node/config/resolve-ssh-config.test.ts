@@ -1,17 +1,20 @@
 import type * as ChildProcessModule from 'node:child_process';
 import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createExecFileSshConfigRunner,
+  expandAgentSocketValue,
   parseSshGOutput,
   splitKnownHostsFileList,
-  resolveAgentSocketFromSshConfig,
-  resolveIdentityAgentFromSshConfig,
+  resolveAgentSocketFromResolved,
   resolveSshConfig,
+  resolveWindowsSshExecutable,
 } from './resolve-ssh-config';
 
 vi.mock('node:child_process', async (original) => {
@@ -20,6 +23,18 @@ vi.mock('node:child_process', async (original) => {
 });
 
 const hasSsh = spawnSync('ssh', ['-V'], { stdio: 'ignore' }).error === undefined;
+
+describe('expandAgentSocketValue', () => {
+  it.each([
+    ['SSH_AUTH_SOCK', { SSH_AUTH_SOCK: '/tmp/default.sock' }, '/tmp/default.sock'],
+    ['$WORK_AGENT', { WORK_AGENT: '/tmp/work.sock' }, '/tmp/work.sock'],
+    ['${WORK_AGENT}', { WORK_AGENT: '/tmp/work.sock' }, '/tmp/work.sock'],
+    ['${MISSING_AGENT}', {}, undefined],
+    ['/tmp/literal.sock', {}, '/tmp/literal.sock'],
+  ])('expands %s', (value, env, expected) => {
+    expect(expandAgentSocketValue(value, env)).toBe(expected);
+  });
+});
 describe('parseSshGOutput', () => {
   it('parses effective OpenSSH config output including repeated and none values', () => {
     const config = parseSshGOutput(`
@@ -188,12 +203,14 @@ describe('resolveSshConfig', () => {
     await expect(resolveSshConfig('--')).rejects.toThrow('Invalid SSH config alias');
   });
 
-  it('executes ssh -G for the selected alias and throws stderr on failure', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-g-'));
-    const sshPath = join(dir, 'ssh');
-    await writeFile(
-      sshPath,
-      `#!/bin/sh
+  it.skipIf(process.platform === 'win32')(
+    'executes ssh -G for the selected alias and throws stderr on failure',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-g-'));
+      const sshPath = join(dir, 'ssh');
+      await writeFile(
+        sshPath,
+        `#!/bin/sh
 if [ "$1" = "-G" ] && [ "$2" = "corp-dev" ]; then
   printf '%s\\n' 'hostname dev.internal' 'user alice' 'port 22'
   exit 0
@@ -201,33 +218,37 @@ fi
 printf '%s\\n' 'missing alias' >&2
 exit 255
 `
-    );
-    await chmod(sshPath, 0o755);
+      );
+      await chmod(sshPath, 0o755);
 
-    await expect(resolveSshConfig('corp-dev', { sshPath })).resolves.toMatchObject({
-      hostname: 'dev.internal',
-      user: 'alice',
-      port: 22,
-    });
-    await expect(resolveSshConfig('unknown', { sshPath })).rejects.toThrow('missing alias');
-  });
+      await expect(resolveSshConfig('corp-dev', { sshPath })).resolves.toMatchObject({
+        hostname: 'dev.internal',
+        user: 'alice',
+        port: 22,
+      });
+      await expect(resolveSshConfig('unknown', { sshPath })).rejects.toThrow('missing alias');
+    }
+  );
 
-  it('times out ssh -G so Match exec cannot hang callers indefinitely', async () => {
-    // Like a slow `Match exec` command: a child of ssh that outlives it and holds its pipes.
-    // The lookup must fail at the timeout, not when that child finally exits.
-    const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-g-timeout-'));
-    const sshPath = join(dir, 'ssh');
-    const marker = join(dir, 'match-exec-finished');
-    await writeFile(sshPath, `#!/bin/sh\n/bin/sh -c 'sleep 3; touch "$0"' '${marker}'\n`);
-    await chmod(sshPath, 0o755);
+  it.skipIf(process.platform === 'win32')(
+    'times out ssh -G so Match exec cannot hang callers indefinitely',
+    async () => {
+      // Like a slow `Match exec` command: a child of ssh that outlives it and holds its pipes.
+      // The lookup must fail at the timeout, not when that child finally exits.
+      const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-g-timeout-'));
+      const sshPath = join(dir, 'ssh');
+      const marker = join(dir, 'match-exec-finished');
+      await writeFile(sshPath, `#!/bin/sh\n/bin/sh -c 'sleep 3; touch "$0"' '${marker}'\n`);
+      await chmod(sshPath, 0o755);
 
-    await expect(resolveSshConfig('corp-dev', { sshPath, timeoutMs: 50 })).rejects.toThrow(
-      'ssh -G timed out after 50ms'
-    );
-    expect(existsSync(marker)).toBe(false);
-  });
+      await expect(resolveSshConfig('corp-dev', { sshPath, timeoutMs: 50 })).rejects.toThrow(
+        'ssh -G timed out after 50ms'
+      );
+      expect(existsSync(marker)).toBe(false);
+    }
+  );
 
-  it.skipIf(!hasSsh)(
+  it.skipIf(!hasSsh || process.platform === 'win32')(
     'fails at the timeout while a real Match exec command still runs',
     async () => {
       const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-g-match-exec-'));
@@ -246,7 +267,7 @@ exit 255
     }
   );
 
-  it('bounds ssh -G output with maxBuffer', async () => {
+  it.skipIf(process.platform === 'win32')('bounds ssh -G output with maxBuffer', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-g-max-buffer-'));
     const sshPath = join(dir, 'ssh');
     await writeFile(
@@ -290,90 +311,136 @@ Host corp-dev
       proxyJump: 'bastion',
       forwardAgent: true,
     });
-    await expect(
-      resolveIdentityAgentFromSshConfig('corp-dev', { runner })
-    ).resolves.toBeUndefined();
-    await expect(resolveAgentSocketFromSshConfig('corp-dev', { runner })).resolves.toEqual({
+    expect(
+      resolveAgentSocketFromResolved(await resolveSshConfig('corp-dev', { runner }), process.env)
+    ).toEqual({
       kind: 'disabled',
     });
   });
 
   it('expands IdentityAgent environment variable values when resolving agent sockets', async () => {
-    await expect(
-      resolveAgentSocketFromSshConfig('corp-dev', {
+    const cases = [
+      {
         env: { WORK_AGENT: '/tmp/work-agent.sock' },
-        runner: async () => ({
-          stdout: `
-hostname dev.internal
-user alice
-port 22
-identityagent $WORK_AGENT
-`,
-          stderr: '',
-        }),
-      })
-    ).resolves.toEqual({ kind: 'socket', path: '/tmp/work-agent.sock' });
-
-    await expect(
-      resolveAgentSocketFromSshConfig('corp-dev', {
+        setting: 'identityagent $WORK_AGENT',
+        expected: { kind: 'socket', path: '/tmp/work-agent.sock' },
+      },
+      {
         env: { SSH_AUTH_SOCK: '/tmp/default-agent.sock' },
-        runner: async () => ({
-          stdout: `
-hostname dev.internal
-user alice
-port 22
-identityagent SSH_AUTH_SOCK
-`,
-          stderr: '',
-        }),
-      })
-    ).resolves.toEqual({ kind: 'socket', path: '/tmp/default-agent.sock' });
+        setting: 'identityagent SSH_AUTH_SOCK',
+        expected: { kind: 'socket', path: '/tmp/default-agent.sock' },
+      },
+      { env: {}, setting: 'identityagent ${MISSING_AGENT}', expected: { kind: 'unset' } },
+    ] as const;
+    for (const { env, setting, expected } of cases) {
+      const runner = async () => ({
+        stdout: `hostname dev.internal\nuser alice\nport 22\n${setting}\n`,
+        stderr: '',
+      });
+      expect(
+        resolveAgentSocketFromResolved(await resolveSshConfig('corp-dev', { runner }), env)
+      ).toEqual(expected);
+    }
+  });
+});
 
-    await expect(
-      resolveAgentSocketFromSshConfig('corp-dev', {
-        env: {},
-        runner: async () => ({
-          stdout: `
-hostname dev.internal
-user alice
-port 22
-identityagent \${MISSING_AGENT}
-`,
-          stderr: '',
-        }),
-      })
-    ).resolves.toEqual({ kind: 'unset' });
+describe('resolveWindowsSshExecutable', () => {
+  it.each([
+    [{ SystemRoot: 'D:\\Windows' }, 'D:\\Windows\\System32\\OpenSSH\\ssh.exe'],
+    [{ SYSTEMROOT: 'E:\\Windows' }, 'E:\\Windows\\System32\\OpenSSH\\ssh.exe'],
+    [{ SystemRoot: '/invalid' }, 'C:\\Windows\\System32\\OpenSSH\\ssh.exe'],
+  ])('uses the Windows system root when OpenSSH exists', (env, expected) => {
+    expect(resolveWindowsSshExecutable(env, (candidate) => candidate === expected)).toBe(expected);
+  });
+
+  it('leaves a missing fallback as a plain ssh spawn failure', () => {
+    expect(resolveWindowsSshExecutable({ SystemRoot: 'C:\\Windows' }, () => false)).toBe('ssh');
   });
 });
 
 describe('createExecFileSshConfigRunner', () => {
-  it('resolves config without a Windows console window', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-config-hidden-'));
-    const sshPath = join(dir, 'ssh');
-    await writeFile(sshPath, '#!/bin/sh\nprintf "hostname dev.internal\\n"\n');
-    await chmod(sshPath, 0o755);
-    vi.mocked(spawn).mockClear();
-
-    await expect(createExecFileSshConfigRunner({ sshPath })('corp-dev')).resolves.toMatchObject({
-      stdout: 'hostname dev.internal\n',
+  function fakeChild(): ChildProcessModule.ChildProcess {
+    const child = new EventEmitter() as ChildProcessModule.ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    Object.assign(child, {
+      stdout,
+      stderr,
+      kill: vi.fn(),
     });
+    return child;
+  }
+
+  it('honors an explicit sshPath on Windows', async () => {
+    const child = fakeChild();
+    vi.mocked(spawn).mockImplementationOnce(() => child);
+    const promise = createExecFileSshConfigRunner({
+      platform: 'win32',
+      sshPath: 'C:\\Custom\\ssh.exe',
+      env: { SystemRoot: 'C:\\Windows' },
+    })('corp-dev');
+    (child.stdout as PassThrough).end('hostname dev.internal\n');
+    (child.stderr as PassThrough).end();
+    child.emit('close', 0);
+
+    await expect(promise).resolves.toMatchObject({ stdout: 'hostname dev.internal\n' });
     expect(vi.mocked(spawn)).toHaveBeenCalledWith(
-      sshPath,
+      'C:\\Custom\\ssh.exe',
       ['-G', 'corp-dev'],
-      expect.objectContaining({ windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      expect.objectContaining({ cwd: 'C:\\Windows' })
     );
   });
 
-  it('gives ssh -G no stdin to wait on, as OpenSSH for Windows would', async () => {
-    // OpenSSH for Windows never returns from ssh -G while its stdin is a pipe. Stand in for it
-    // with a script that reads stdin to the end before answering.
-    const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-config-stdin-'));
-    const sshPath = join(dir, 'ssh');
-    await writeFile(sshPath, '#!/bin/sh\ncat > /dev/null\nprintf "hostname dev.internal\\n"\n');
-    await chmod(sshPath, 0o755);
+  it('does not resolve a bare Windows ssh name from cwd', async () => {
+    const child = fakeChild();
+    vi.mocked(spawn).mockImplementationOnce(() => child);
+    const promise = createExecFileSshConfigRunner({
+      platform: 'win32',
+      sshPath: 'ssh.exe',
+      env: { SystemRoot: 'C:\\Windows', PATH: 'C:\\evil-repo' },
+      fileExists: () => false,
+    })('corp-dev');
+    (child.stdout as PassThrough).end('hostname dev.internal\n');
+    (child.stderr as PassThrough).end();
+    child.emit('close', 0);
 
-    await expect(createExecFileSshConfigRunner({ sshPath })('corp-dev')).resolves.toMatchObject({
-      stdout: 'hostname dev.internal\n',
-    });
+    await expect(promise).resolves.toMatchObject({ stdout: 'hostname dev.internal\n' });
+    expect(vi.mocked(spawn).mock.calls.at(-1)?.[0]).toBe('ssh');
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'resolves config without a Windows console window',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-config-hidden-'));
+      const sshPath = join(dir, 'ssh');
+      await writeFile(sshPath, '#!/bin/sh\nprintf "hostname dev.internal\\n"\n');
+      await chmod(sshPath, 0o755);
+      vi.mocked(spawn).mockClear();
+
+      await expect(createExecFileSshConfigRunner({ sshPath })('corp-dev')).resolves.toMatchObject({
+        stdout: 'hostname dev.internal\n',
+      });
+      expect(vi.mocked(spawn)).toHaveBeenCalledWith(
+        sshPath,
+        ['-G', 'corp-dev'],
+        expect.objectContaining({ windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      );
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'gives ssh -G no stdin to wait on, as OpenSSH for Windows would',
+    async () => {
+      // OpenSSH for Windows never returns from ssh -G while its stdin is a pipe. Stand in for it
+      // with a script that reads stdin to the end before answering.
+      const dir = await mkdtemp(join(tmpdir(), 'emdash-ssh-config-stdin-'));
+      const sshPath = join(dir, 'ssh');
+      await writeFile(sshPath, '#!/bin/sh\ncat > /dev/null\nprintf "hostname dev.internal\\n"\n');
+      await chmod(sshPath, 0o755);
+
+      await expect(createExecFileSshConfigRunner({ sshPath })('corp-dev')).resolves.toMatchObject({
+        stdout: 'hostname dev.internal\n',
+      });
+    }
+  );
 });

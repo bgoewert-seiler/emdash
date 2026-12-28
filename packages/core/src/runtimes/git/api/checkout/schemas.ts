@@ -1,5 +1,11 @@
+import { err, type Result } from '@emdash/shared';
 import { z } from 'zod';
-import { portableRelativePathSchema } from '#primitives/path/api';
+import {
+  parsePortableRelativePath,
+  resultTransform,
+  type PathError,
+  type PortableRelativePath,
+} from '#primitives/path/api';
 import { gitBranchRefSchema } from '#runtimes/git/api/repository/states/refs';
 import { gitOperationCredentialsSchema } from '#runtimes/git/api/schemas';
 import { checkoutSelectorSchema } from '#runtimes/git/api/selectors';
@@ -19,23 +25,32 @@ export const gitChangeStatusSchema = z.enum([
 ]);
 export type GitChangeStatus = z.infer<typeof gitChangeStatusSchema>;
 
-export const gitFilePathSchema = portableRelativePathSchema.refine(
-  (path) => path.length > 0,
-  'Git file path must not be empty'
-);
+/**
+ * Parses a checkout-relative path as Git names it. Git separates directories with `/` on every
+ * host, so a backslash is part of a file name: `\\notes.txt` is a file in the checkout root,
+ * not a UNC share. Such a name is parsed as `./<name>`, which keeps every other portable path
+ * rule. Hosts whose separator is a backslash still refuse these names before running Git.
+ */
+export function parseGitFilePath(input: string): Result<PortableRelativePath, PathError> {
+  if (!input.startsWith('\\\\')) return parsePortableRelativePath(input);
+  const parsed = parsePortableRelativePath(`./${input}`);
+  return parsed.success ? parsed : err({ ...parsed.error, input });
+}
+
+export const gitFilePathSchema = z
+  .string()
+  .transform(resultTransform(parseGitFilePath))
+  .refine((path) => path.length > 0, 'Git file path must not be empty');
 export type GitFilePath = z.infer<typeof gitFilePathSchema>;
 
 /** Paths within a checkout use the portable, checkout-relative path vocabulary. */
-export const fileChangeSchema = z.object({
+export const gitChangeSchema = z.object({
   path: gitFilePathSchema,
   status: gitChangeStatusSchema,
   additions: z.number().int(),
   deletions: z.number().int(),
   indexOid: z.string().optional(),
 });
-export type FileChange = z.infer<typeof fileChangeSchema>;
-
-export const gitChangeSchema = fileChangeSchema;
 export type GitChange = z.infer<typeof gitChangeSchema>;
 
 export const commitSchema = z.object({
@@ -44,14 +59,14 @@ export const commitSchema = z.object({
   subject: z.string(),
   body: z.string(),
   author: z.string(),
-  /** Author date as epoch milliseconds (convention 4). */
+  /** Author date as epoch milliseconds. */
   date: z.number().int(),
   isPushed: z.boolean(),
   tags: z.array(z.string()),
 });
 export type Commit = z.infer<typeof commitSchema>;
 
-export const commitFileSchema = fileChangeSchema;
+export const commitFileSchema = gitChangeSchema;
 export type CommitFile = z.infer<typeof commitFileSchema>;
 
 export const gitLogResultSchema = z.object({
@@ -64,7 +79,7 @@ export const blameHunkSchema = z.object({
   oid: z.string(),
   author: z.string(),
   authorEmail: z.string(),
-  /** Author date as epoch milliseconds (convention 4). */
+  /** Author date as epoch milliseconds. */
   date: z.number().int(),
   summary: z.string(),
   startLine: z.number().int(),
@@ -178,9 +193,6 @@ export function toRangeString(range: MergeBaseRange): string {
   return `${toRefString(range.base)}...${toRefString(range.head)}`;
 }
 
-// -- Mutation option shapes --
-
-// GitLogOptions.base/head are restricted to GitObjectRef (branch|commit|tag only)
 export const gitLogOptionsSchema = z.object({
   limit: z.number().int().optional(),
   skip: z.number().int().optional(),
@@ -217,8 +229,6 @@ export const pushOptionsSchema = z.object({
   force: z.boolean().optional(),
 });
 export type PushOptions = z.infer<typeof pushOptionsSchema>;
-
-// -- Job inputs --
 
 export const pushJobInputSchema = checkoutSelectorSchema.extend({
   options: pushOptionsSchema.optional(),

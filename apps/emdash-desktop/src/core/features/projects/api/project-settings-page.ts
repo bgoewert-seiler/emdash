@@ -3,6 +3,7 @@ import type {
   PersonalProjectConfig,
   ProjectConfigState,
   ResolvedProjectConfig,
+  TeamConfigState,
 } from '@emdash/core/runtimes/workspace-registry/api';
 import type {
   AgentGitCredentialsSetting,
@@ -20,6 +21,7 @@ import type {
 import type { UpdateProjectSettingsError } from '@core/primitives/projects/api';
 import type { ProjectAttachmentError } from './attachments';
 import type { HostObservation } from './host-observation';
+import { teamConfigBlock, type TeamConfigBlock } from './team-config';
 
 type LifecycleScript = 'prepare' | 'setup' | 'run' | 'teardown';
 
@@ -44,6 +46,9 @@ export type ProjectLifecycleDomainSnapshot = {
   sources: {
     [K in LifecycleScript]: ProjectSettingsDomainSource<string>[];
   };
+  /** Approval of the repository's `.emdash.json` commands; absent on Hosts below 13.7. */
+  teamConfig?: TeamConfigState;
+  teamConfigBlock: TeamConfigBlock | null;
   writeTargets: ProjectSettingsWriteTargetOption[];
 };
 
@@ -190,7 +195,8 @@ export type ProjectSettingsPage = {
 export type ProjectSettingsError =
   | UpdateProjectSettingsError
   | ProjectAttachmentError
-  | { type: 'workspace-not-found'; workspaceId: string };
+  | { type: 'workspace-not-found'; workspaceId: string }
+  | { type: 'team-config-approval-failed'; message: string };
 
 export type MigrateProjectConfigResult = {
   page: ProjectSettingsPage;
@@ -231,6 +237,7 @@ export function projectConfigDomainsFromState(
   const {
     preservePatterns: _personalPreservePatterns,
     env: _personalEnv,
+    approvedTeamConfigDigest: _approvedTeamConfigDigest,
     ...lifecyclePersonal
   } = config.personalConfig;
   const {
@@ -251,6 +258,8 @@ export function projectConfigDomainsFromState(
         run: config.sources.run.map(source),
         teardown: config.sources.teardown.map(source),
       },
+      ...(config.teamConfig ? { teamConfig: config.teamConfig } : {}),
+      teamConfigBlock: teamConfigBlock(config),
       writeTargets,
     },
     fileHandling: {

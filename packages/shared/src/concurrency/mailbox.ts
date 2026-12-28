@@ -1,7 +1,8 @@
-import { abortableWait } from '../scheduling';
+import { abortableWait, abortReason } from '../scheduling';
 import {
   createBoundedBuffer,
   type BoundedBuffer,
+  type BoundedBufferOfferResult,
   type BoundedBufferOverflow,
 } from './bounded-buffer';
 import type { Disposable } from './disposable';
@@ -9,12 +10,7 @@ import type { Disposable } from './disposable';
 export type MailboxOverflow = 'suspend' | 'reject' | 'drop-oldest' | 'drop-newest';
 export type MailboxState = 'open' | 'closing' | 'closed' | 'failed';
 
-export type MailboxOfferResult<T> =
-  | { kind: 'accepted' }
-  | { kind: 'accepted'; dropped: T }
-  | { kind: 'dropped'; value: T }
-  | { kind: 'full' }
-  | { kind: 'closed' };
+export type MailboxOfferResult<T> = BoundedBufferOfferResult<T> | { kind: 'closed' };
 
 export type CreateMailboxOptions<T> = {
   capacity: number;
@@ -44,7 +40,6 @@ type PendingTake<T> = {
 type PendingOffer<T> = {
   value: T;
   resolve: (result: MailboxOfferResult<T>) => void;
-  reject: (error: unknown) => void;
 };
 
 export class MailboxClosedError extends Error {
@@ -110,15 +105,15 @@ class MailboxImpl<T> implements Mailbox<T> {
       take.resolve(value);
       return { kind: 'accepted' };
     }
-    if (this.overflow === 'suspend' && this.buffer.size >= this.buffer.capacity) {
-      return { kind: 'full' };
-    }
-    return this.buffer.offer(value) as MailboxOfferResult<T>;
+    return this.buffer.offer(value);
   }
 
   offer(value: T, options: { signal?: AbortSignal } = {}): Promise<MailboxOfferResult<T>> {
     if (value === undefined) {
       return Promise.reject(new Error('Mailbox cannot accept undefined values'));
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(abortReason(options.signal, 'Mailbox offer aborted'));
     }
     if (this.overflow !== 'suspend') return Promise.resolve(this.tryOffer(value));
     const immediate = this.tryOffer(value);
@@ -127,11 +122,7 @@ class MailboxImpl<T> implements Mailbox<T> {
     return abortableWait<MailboxOfferResult<T>>(
       { signal: options.signal, fallback: 'Mailbox offer aborted' },
       (settle) => {
-        const pending: PendingOffer<T> = {
-          value,
-          resolve: settle.resolve,
-          reject: settle.reject,
-        };
+        const pending: PendingOffer<T> = { value, resolve: settle.resolve };
         this.suspendedOffers.push(pending);
         return () => this.removeSuspendedOffer(pending);
       }
@@ -151,6 +142,8 @@ class MailboxImpl<T> implements Mailbox<T> {
   }
 
   drain(limit = Number.POSITIVE_INFINITY): T[] {
+    if (this.iteratorActive)
+      throw new MailboxConsumerError('Mailbox already has an active iterator');
     const values: T[] = [];
     while (values.length < limit) {
       const value = this.buffer.take();
@@ -206,6 +199,9 @@ class MailboxImpl<T> implements Mailbox<T> {
   private takeInternal(options: { signal?: AbortSignal }, fromActiveIterator: boolean): Promise<T> {
     if (this.iteratorActive && !fromActiveIterator) {
       return Promise.reject(new MailboxConsumerError('Mailbox already has an active iterator'));
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(abortReason(options.signal, 'Mailbox take aborted'));
     }
 
     const value = this.buffer.take();

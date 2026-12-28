@@ -125,6 +125,40 @@ describe('open-file command contract', () => {
     });
   });
 
+  it('opens the target of a link whose label is inline code', async () => {
+    const onOpenFile = vi.fn();
+    const host = mount(
+      [
+        {
+          kind: 'message',
+          id: 'message-1',
+          role: 'assistant',
+          text: 'See [`src/app.ts`](src/app.ts) and [`docs`](https://example.com/docs), not `plain`.',
+        },
+      ],
+      {
+        classifyLink: (href) =>
+          href === 'src/app.ts' ? { kind: 'workspace-file', path: href } : { kind: 'external' },
+        onOpenFile,
+      }
+    );
+    await nextPaint();
+
+    const links = [...host.querySelectorAll<HTMLElement>('a[href]')];
+    expect(links.map((link) => [link.textContent, link.getAttribute('href')])).toEqual([
+      ['src/app.ts', 'src/app.ts'],
+      ['docs', 'https://example.com/docs'],
+    ]);
+
+    expect(dispatchLinkClick(links[0])).toBe(true);
+    expect(onOpenFile).toHaveBeenCalledWith({
+      path: 'src/app.ts',
+      itemId: 'message-1#0',
+      source: 'prose-link',
+    });
+    expect(dispatchLinkClick(links[1])).toBe(false);
+  });
+
   it('routes diff, file-operation, and resource file rows through onOpenFile', async () => {
     const onOpenFile = vi.fn();
     const host = mount(
@@ -221,6 +255,28 @@ describe('open-file command contract', () => {
     expect(host.textContent).toContain('Read File');
     expect(host.querySelector('[role="button"]')).toBeNull();
     expect(onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes two identical file chips by their written spelling', async () => {
+    const id = String.raw`src/a\plain.ts`;
+    const text = String.raw`@[a\\plain.ts](<src/a\\plain.ts>) @[alias](<src/a\\plain.ts>)`;
+    const onClickMention = vi.fn();
+    const host = mount(
+      [{ kind: 'message', id: 'm', role: 'user', text }],
+      { onClickMention },
+      { resolve: () => ({ id, label: id, name: 'override', kind: 'file' }) }
+    );
+    await nextPaint();
+
+    for (const index of [0, 1]) {
+      const chips = Array.from(host.querySelectorAll('span')).filter(
+        (el) => el.textContent === 'override' && el.style.cursor === 'pointer'
+      );
+      expect(chips).toHaveLength(2);
+      chips[index].click();
+    }
+    const arg = { id, label: 'override', kind: 'file', itemId: 'm#0', source: 'prose-mention' };
+    expect(onClickMention.mock.calls).toStrictEqual([[{ ...arg, literalBackslash: true }], [arg]]);
   });
 
   it('routes file mentions through onClickMention', async () => {

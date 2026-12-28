@@ -129,14 +129,17 @@ you select an OrcaRouter model from the OpenCode model picker.
   update argv). Runtimes receive only the narrow resolver contract and must not infer package
   managers, fetch latest versions, or keep a second executable cache.
 - Agent list/status reads observe the demand-driven dependency snapshot; they must not force a
-  full refresh. Explicit overlapping desktop refreshes share one request, and independent provider
-  PATH probes run concurrently so Windows lookup latency does not accumulate across every provider.
+  full refresh. Overlapping desktop refreshes share one request. A sweep queues agents first, runs
+  at most four subprocesses at once, and stops after 12 s. Inconclusive lookups keep the last
+  answer; interactive checks bypass the sweep queue. Observed snapshots re-probe after 60 s.
 - Install command metadata stays sudo-free and declares an elevation policy. Commands that always
   require elevation are wrapped by the host-dependency runtime, while npm-style `on-failure`
   commands first run with user privileges and may be explicitly retried with passwordless sudo
   after a permission-classified failure. Homebrew and user-local installers must remain
   `never`-elevated.
-- A provider self-update command runs directly as argv against the selected PATH binary. There is no
+- A provider self-update command runs directly as argv against the selected PATH binary. The backend
+  supports it (`agents.update`), but nothing looks up newer versions, so there is currently no UI
+  for it: settings neither checks for nor offers agent updates. There is no
   interpolated shell command and no uninstall/install lifecycle in provider metadata. Future managed
   sources such as Nix should add new source and selection variants without changing runtime spawn
   injection.
@@ -149,6 +152,17 @@ you select an OrcaRouter model from the OpenCode model picker.
   with a `command` field. Overrides accept executable files or PATH names; use a wrapper script for
   commands with arguments, such as `srt claude`.
 - Claude uses deterministic `--session-id` values for conversation isolation.
+- Bob, Continue, Devin, Hermes, Kilo Code, Letta, MiMo Code and OpenCode reopen the latest session
+  when a terminal resume cannot name one (`--continue`, `--resume`, or Letta started without
+  `--new`). Beside another conversation of the provider in the same folder and host that session
+  may be the other one's, so `TuiConversationProvider` starts a new session instead. The TUI
+  runtime does the same before it respawns a crashed agent: when the resume command would not name
+  the session and another conversation of the provider launched in that folder. Kilo Code, MiMo
+  Code and OpenCode report a native `ses…` id through their plugin and resume it with `--session`,
+  so they are guarded only until it is captured. Emdash captures no id from the others, so beside a
+  sibling they start empty on every reopen; alone they resume as before. `cn --resume` reopens the
+  latest Continue session of the host whatever its folder, so every other Continue conversation on
+  the host counts as a sibling.
 - Static plugin model catalogs supply suggestions before a conversation starts. Keep their IDs
   compatible with the provider's ACP catalog and terminal model flag. Preserve saved IDs that are
   absent from the static suggestions; only the live ACP catalog can determine whether a chat
@@ -180,6 +194,16 @@ you select an OrcaRouter model from the OpenCode model picker.
   The initial prompt follows `--` because Bob rejects a positional that looks like an option.
   Emdash never passes `--accept-license` or `--trust`; auto-trusted worktrees are recorded in
   `~/.bob/trustedFolders.json`, and MCP servers sync to `~/.bob/settings/mcp.json`.
+- Rovo Dev runs `rovo run` in terminal mode and `rovo acp` in chat mode. A terminal conversation
+  with a model passes it to `rovo run` with `--model`. MCP servers sync to
+  `~/.rovo/mcp.json`, the file `rovo mcp` opens, and each new one names its `transport`.
+  The key in `mcpServers` identifies the server. A nested `name` is preserved as metadata. An SSE
+  server keeps `transport: "sse"` when it is saved again. A command server with no `transport`
+  is stdio to Rovo, so a server without one gets none added while it stays a command or URL
+  server. Chats send `rovo acp` no `mcpServers` (`agentLoadsConfig`): Rovo loads the file itself,
+  so only servers reviewed in Rovo start, and `mcp.disabledMcpServers` in `~/.rovo/config.yml`
+  still applies. Rovo reviews a server by its command and args, or by its URL, so a server whose
+  command, args or URL is edited in Emdash stays off until it is reviewed in Rovo again.
 
 ## Adding Or Changing A Provider
 

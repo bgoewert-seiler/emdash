@@ -103,7 +103,9 @@ export async function inspectWorkspacePath(
 
   // Linked worktree: git-dir is <common>/worktrees/<adminName>; the owning repository's
   // working directory is the parent of the common .git dir.
-  const repositoryPath = await realpathSafe(path.dirname(commonDir));
+  const commonRealpath = await realpathSafe(commonDir);
+  const repositoryPath =
+    path.basename(commonRealpath) === '.git' ? path.dirname(commonRealpath) : commonRealpath;
   return { kind: 'worktree', repositoryPath, gitAdminName: path.basename(gitDir) };
 }
 
@@ -161,10 +163,18 @@ function nonInteractiveEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   };
 }
 
-async function realpathSafe(target: string): Promise<string> {
+export async function realpathSafe(target: string): Promise<string> {
   try {
     return await fs.realpath(target);
   } catch {
     return target;
+  }
+}
+
+export async function isDirectory(target: string): Promise<boolean> {
+  try {
+    return (await fs.stat(target)).isDirectory();
+  } catch {
+    return false;
   }
 }

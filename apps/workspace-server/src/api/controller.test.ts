@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -5,7 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { parseNativeAbsolute } from '@emdash/core/primitives/path/api';
 import type { TerminalShellResolver } from '@emdash/core/primitives/terminal-shell/api';
-import type { AcpApiContract } from '@emdash/core/runtimes/acp/api';
+import { acpApiContract } from '@emdash/core/runtimes/acp/api';
 import { filesContract } from '@emdash/core/runtimes/files/api';
 import { createFilesController, FilesRuntime } from '@emdash/core/runtimes/files/node';
 import { gitContract } from '@emdash/core/runtimes/git/api';
@@ -78,6 +79,103 @@ describe('createWorkspaceWireController', () => {
     );
 
     expect(acp.sendPrompt).toHaveBeenCalledWith(input, { signal, timeoutMs: 0 });
+  });
+
+  it('forwards the signal and a five-minute deadline when starting the ACP session', async () => {
+    const acp = createFakeAcpClient();
+    const controller = createTestWorkspaceWireController({ acp });
+    const signal = new AbortController().signal;
+
+    await expect(controller.call('acp.startSession', acpStartInput, { signal })).resolves.toEqual(
+      ok({ sessionId: 'acp-session-1' })
+    );
+
+    expect(acp.startSession).toHaveBeenCalledWith(acpStartInput, { signal, timeoutMs: 300_000 });
+  });
+
+  describe('ACP session start forwarding', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([40, 240])('accepts a startSession response after %i seconds', async (seconds) => {
+      const { workspace, acpWorker, finish } = forwardedAcpStart();
+      try {
+        const pending = workspace.client.acp
+          .startSession(acpStartInput, { timeoutMs: 0 })
+          .catch((error: unknown) => error);
+
+        await vi.advanceTimersByTimeAsync(seconds * 1_000);
+        finish();
+        await expect(pending).resolves.toEqual(ok({ sessionId: 'acp-session-1' }));
+      } finally {
+        await workspace.dispose();
+        await acpWorker.dispose();
+      }
+    });
+
+    it('rejects a hung startSession at five minutes', async () => {
+      const { workspace, acpWorker } = forwardedAcpStart();
+      try {
+        const rejected = vi.fn();
+        void workspace.client.acp.startSession(acpStartInput, { timeoutMs: 0 }).catch(rejected);
+
+        await vi.advanceTimersByTimeAsync(300_000 - 1);
+        expect(rejected).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(rejected).toHaveBeenCalledWith(
+          expect.objectContaining({
+            code: 'TIMEOUT',
+            message: "Wire call 'startSession' timed out after 300000ms",
+          })
+        );
+      } finally {
+        await workspace.dispose();
+        await acpWorker.dispose();
+      }
+    });
+
+    it('still cancels startSession on the worker when the caller aborts', async () => {
+      const { workspace, acpWorker, workerSignal } = forwardedAcpStart();
+      try {
+        const abort = new AbortController();
+        const pending = workspace.client.acp
+          .startSession(acpStartInput, { timeoutMs: 0, signal: abort.signal })
+          .catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(workerSignal()?.aborted).toBe(false);
+
+        abort.abort();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(await pending).toMatchObject({ code: 'CANCELLED' });
+        expect(workerSignal()?.aborted).toBe(true);
+      } finally {
+        await workspace.dispose();
+        await acpWorker.dispose();
+      }
+    });
+
+    it('still fails startSession when the ACP worker connection drops', async () => {
+      const { workspace, acpWorker } = forwardedAcpStart();
+      try {
+        const pending = workspace.client.acp
+          .startSession(acpStartInput, { timeoutMs: 0 })
+          .catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        acpWorker.pair.disconnect();
+
+        expect(await pending).toMatchObject({ code: 'DISCONNECTED' });
+      } finally {
+        await workspace.dispose();
+        await acpWorker.dispose();
+      }
+    });
   });
 
   describe('workspace registry forwarding', () => {
@@ -245,43 +343,50 @@ function callRegistry(
   return invoke(longRunningRegistryVerbs[verb].input);
 }
 
-function createFakeAcpClient(): ContractClient<AcpApiContract> {
-  const liveSource = {
-    snapshot: async () => ({ version: 0, data: null }),
-    attach: async () => () => {},
-    asLiveSource: () => null,
-  };
-  const liveModel = (def: unknown) => ({
-    kind: 'liveModelClientHandle' as const,
-    def,
-    state: () => liveSource,
-    mutate: async () => ok(undefined),
-  });
-  const liveLog = (def: unknown) => ({
-    kind: 'liveLogClientHandle' as const,
-    def,
-    handle: () => liveSource,
-  });
+const acpStartInput = {
+  mode: 'fresh' as const,
+  conversationId: 'conversation-1',
+  providerId: 'codex',
+  cwd: '/tmp/project',
+  sessionId: null,
+};
 
+/**
+ * The workspace server in front of an ACP worker whose startSession settles only when the
+ * test finishes it; the desktop starts sessions with no deadline, so only the server's hop
+ * to the worker is under test.
+ */
+function forwardedAcpStart() {
+  let finish = () => {};
+  let workerSignal: AbortSignal | undefined;
+  const acpWorker = createTestWire(defineContract({ startSession: acpApiContract.startSession }), {
+    startSession: (_input, meta) => {
+      workerSignal = meta.signal;
+      return new Promise((resolve) => {
+        finish = () => resolve(ok({ sessionId: 'acp-session-1' }));
+      });
+    },
+  });
+  const workspace = createTestWire(
+    workspaceWireContract,
+    createTestWorkspaceWireController({
+      acp: { ...createTestRuntimeClients().acp, ...acpWorker.client },
+    })
+  );
   return {
-    attach: vi.fn(),
+    workspace,
+    acpWorker,
+    finish: () => finish(),
+    workerSignal: () => workerSignal,
+  };
+}
+
+function createFakeAcpClient() {
+  return {
+    ...createTestRuntimeClients().acp,
     startSession: vi.fn(async () => ok({ sessionId: 'acp-session-1' })),
-    terminate: vi.fn(),
     sendPrompt: vi.fn(async () => ok({ queued: false })),
-    editQueuedPrompt: vi.fn(),
-    deleteQueuedPrompt: vi.fn(),
-    changeQueuePromptOrder: vi.fn(),
-    cancelTurn: vi.fn(),
-    setOption: vi.fn(),
-    resolvePermission: vi.fn(),
-    exportAcpTranscript: vi.fn(),
-    exportRawAcpLog: vi.fn(),
-    loadHistory: vi.fn(),
-    sessions: liveModel(workspaceWireContract.acp.sessions),
-    session: liveModel(workspaceWireContract.acp.session),
-    subagent: liveModel(workspaceWireContract.acp.subagent),
-    terminalOutput: liveLog(workspaceWireContract.acp.terminalOutput),
-  } as unknown as ContractClient<AcpApiContract>;
+  };
 }
 
 describe('runtime domain forwarding', () => {
@@ -314,7 +419,7 @@ describe('runtime domain forwarding', () => {
     const terminalsRuntime = new TerminalsRuntime({
       spawner,
       userEnv: async () => ({}),
-      shellResolver,
+      createShellResolver: () => shellResolver,
     });
     const terminals = createTestWire(
       terminalsContract,
@@ -459,7 +564,7 @@ describe('createWorkspaceWireController', () => {
       {
         appVersion: '1.2.3',
         daemonId: 'daemon-test',
-        startedAt: Date.now(),
+        startedAt: Date.now() - 60_000,
       }
     );
 
@@ -470,7 +575,9 @@ describe('createWorkspaceWireController', () => {
       version: '1.2.3',
       protocolVersion: PROTOCOL_VERSION,
     });
-    expect((result as { uptimeMs: number }).uptimeMs).toBeGreaterThanOrEqual(0);
+    const { uptimeMs } = result as { uptimeMs: number };
+    expect(uptimeMs).toBeGreaterThanOrEqual(60_000);
+    expect(uptimeMs).toBeLessThan(120_000);
   });
 
   it('initializes compatible clients with the negotiated minor version', async () => {
@@ -591,14 +698,8 @@ describe('createWorkspaceWireController', () => {
   });
 });
 
-function listen(server: net.Server, host: string, port: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen({ host, port }, () => {
-      server.removeListener('error', reject);
-      resolve();
-    });
-  });
+async function listen(server: net.Server, host: string, port: number): Promise<void> {
+  await once(server.listen({ host, port }), 'listening');
 }
 
 function closeServer(server: net.Server): Promise<void> {

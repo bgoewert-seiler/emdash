@@ -4,15 +4,14 @@ import type {
   TabResource,
 } from '@core/primitives/workbench-shell/browser/tabs/core/tab-provider';
 import { closeTabOnMembershipLoss } from '../close-tab-on-membership-loss';
+import { renameConversationWithFeedback } from '../rename-conversation';
 import type { AcpChatStore } from './acp-chat-store';
 import { closeSubagentTabs } from './acp-subagent-tabs';
 
 /**
  * Domain resource for a single open ACP-chat tab.
  *
- * Thin wrapper over AcpChatStore that implements TabResource.
  * The store's lifecycle is managed by AcpChatResourceManager (retain/release).
- * This resource simply exposes the store and bootstraps it on activate.
  */
 export class AcpChatTabResource implements TabResource {
   private readonly stopWatchingMembership: () => void;
@@ -59,8 +58,10 @@ export class AcpChatTabResource implements TabResource {
   }
 
   rename(name: string): void {
-    void conversationRegistry
-      .get(this.store.taskId)
-      ?.renameConversation(this.store.conversationId, name);
+    renameConversationWithFeedback(
+      conversationRegistry.get(this.store.taskId),
+      this.store.conversationId,
+      name
+    );
   }
 }

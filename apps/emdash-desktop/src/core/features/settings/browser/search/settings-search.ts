@@ -3,11 +3,11 @@ import { settingsPageContributions } from '@core/manifests/browser/settings-page
 import { detectPlatformContext } from '@core/primitives/keybindings/api';
 
 export type SettingsSearchEntry = {
-  /** Stable kebab-case id; for SettingRow-backed settings it equals slugifySettingLabel(label). */
+  /** Stable kebab-case id; for SettingsRow-backed settings it equals slugifySettingLabel(label). */
   id: string;
   /** The visible label of the setting in the UI. */
   label: string;
-  tab: Exclude<SettingsPageTab, 'docs'>;
+  tab: SettingsPageTab;
   description?: string;
   /** Extra terms (synonyms, provider names) that should also match this entry. */
   keywords?: string[];
@@ -229,7 +229,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     label: 'System',
     tab: 'system',
     description: 'Review local resource utilization and system dependencies.',
-    keywords: ['cpu', 'memory', 'disk', 'dependencies', 'git', 'tmux'],
+    keywords: ['cpu', 'memory', 'disk', 'dependencies', 'git', 'tmux', 'monitor', 'performance'],
   },
 
   // Interface
@@ -304,13 +304,6 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ['time'],
   },
   {
-    id: 'resource-monitor',
-    label: 'Resource monitor',
-    tab: 'interface',
-    description: 'Track CPU and memory usage for running agents.',
-    keywords: ['cpu', 'memory', 'performance'],
-  },
-  {
     id: 'context-bar',
     label: 'Context bar',
     tab: 'interface',
@@ -361,8 +354,14 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
 ];
 
+// Punctuation separates query tokens, so a hyphenated query like "dark-mode"
+// (or a pasted kebab-case id) matches the spaced label/keywords. Tokens are
+// alphanumeric-only, so they still substring-match hyphenated labels.
 function normalizeQuery(query: string): string[] {
-  return query.toLowerCase().split(/\s+/).filter(Boolean);
+  return query
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
 }
 
 function entryMatchesTokens(entry: SettingsSearchEntry, tokens: string[]): boolean {

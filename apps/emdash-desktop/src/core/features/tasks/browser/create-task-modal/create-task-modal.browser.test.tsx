@@ -5,7 +5,10 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
-import { MISSING_PUSH_REMOTE_REASON } from '@core/features/tasks/api/browser/create-task-modal/use-workspace-config';
+import {
+  BRANCH_EXISTS_REASON,
+  MISSING_PUSH_REMOTE_REASON,
+} from '@core/features/tasks/api/browser/create-task-modal/use-workspace-config';
 import { confirmRegistry } from '@core/primitives/keybindings/browser/confirm-registry';
 import { CreateTaskModal } from './create-task-modal';
 
@@ -18,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   missingBranch: false,
   issueBranchNotice: null as { sourceBranch: string; runsOn: string | null } | null,
+  branchNameTaken: false,
   missingPushRemote: false,
   stalePushRemote: null as string | null,
   pushRemotePending: false,
@@ -73,6 +77,7 @@ vi.mock('./use-create-task-state', async () => {
         workspaceConfig: {
           missingBranch: mocks.missingBranch,
           issueBranchNotice: mocks.issueBranchNotice,
+          branchNameTaken: mocks.branchNameTaken,
           missingPushRemote: mocks.missingPushRemote,
           stalePushRemote: mocks.stalePushRemote,
           pushRemotePending: mocks.pushRemotePending,
@@ -175,6 +180,7 @@ beforeEach(() => {
   mocks.supported = true;
   mocks.missingBranch = false;
   mocks.issueBranchNotice = null;
+  mocks.branchNameTaken = false;
   mocks.missingPushRemote = false;
   mocks.stalePushRemote = null;
   mocks.pushRemotePending = false;
@@ -246,6 +252,17 @@ it('explains a Create blocked on an unresolved base branch', async () => {
   await expect
     .element(create)
     .toHaveAccessibleName('Create. Select a branch in Workspace Settings.');
+});
+it('explains a Create blocked on a branch name that is taken', async () => {
+  mocks.branchNameTaken = true;
+  await render();
+  const create = page.getByRole('button', { name: /^Create\b/ });
+  await expect.element(create).toBeDisabled();
+  await expect.element(create).toHaveAccessibleName(`Create. ${BRANCH_EXISTS_REASON}`);
+  // The branch field can be behind the other tab, so the reason must also be in the footer.
+  await expect
+    .element(page.getByRole('status').filter({ hasText: BRANCH_EXISTS_REASON }))
+    .toBeVisible();
 });
 // Mirrors the app.confirm command: run the topmost confirm action only when it is enabled.
 function pressConfirmShortcut() {

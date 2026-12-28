@@ -90,7 +90,6 @@ describe('buildAutomationDeployment', () => {
     mocks.rows.push([
       {
         base: JSON.stringify({ baseRemote: 'origin', pushRemote: 'fork' }),
-        shareable: JSON.stringify({ preservePatterns: ['.env.local'] }),
       },
     ]);
     await expect(buildAutomationDeployment(dependencies, automationFixture())).resolves.toEqual({
@@ -117,7 +116,7 @@ describe('buildAutomationDeployment', () => {
           repository: repositoryRef,
           worktreePoolPath: hostPathFromNative('/worktrees/repo-12345678'),
           baseRemote: 'origin',
-          preservePatterns: ['.env.local'],
+          preservePatterns: [],
           git: {
             kind: 'create-branch',
             fromBranch: { type: 'local', branch: 'main' },
@@ -163,25 +162,11 @@ describe('buildAutomationDeployment', () => {
       path: '/repo',
       connectionId: 'ssh-1',
     });
-    await expect(buildAutomationDeployment(dependencies, automationFixture())).resolves.toEqual({
+    await expect(
+      buildAutomationDeployment(dependencies, automationFixture())
+    ).resolves.toMatchObject({
       success: true,
       data: {
-        automationId: 'automation-1',
-        enabled: true,
-        name: 'Review changes',
-        revision: 1,
-        schedule: { expr: '0 9 * * 1', tz: 'America/Los_Angeles' },
-        agent: {
-          type: 'acp',
-          title: 'Review changes',
-          start: {
-            providerId: 'claude',
-            initialQueue: [{ text: 'Review the latest changes' }],
-            options: {
-              model: 'sonnet',
-            },
-          },
-        },
         workspace: {
           kind: 'worktree',
           repository: hostFileRef(remote, hostPathFromNative('/repo')),
@@ -201,13 +186,33 @@ describe('buildAutomationDeployment', () => {
     mocks.rows.push([
       {
         base: JSON.stringify({ baseRemote: 'gone' }),
-        shareable: JSON.stringify({}),
       },
     ]);
     const result = await buildAutomationDeployment(dependencies, automationFixture());
     expect(result).toMatchObject({
       success: true,
       data: { workspace: { baseRemote: 'origin' } },
+    });
+  });
+  it('invalid shareable JSON keeps stored git settings', async () => {
+    mocks.rows.push([
+      { base: JSON.stringify({ baseRemote: 'fork' }), shareable: 'left over from an old version' },
+    ]);
+    const result = await buildAutomationDeployment(dependencies, automationFixture());
+    expect(result).toMatchObject({
+      success: true,
+      data: { workspace: { baseRemote: 'fork' } },
+    });
+  });
+  it('worktree pool failure keeps its message', async () => {
+    mocks.resolveWorktreePool.mockResolvedValue({
+      success: false,
+      error: { message: 'The worktree directory is not writable.' },
+    });
+    const result = await buildAutomationDeployment(dependencies, automationFixture());
+    expect(result).toEqual({
+      success: false,
+      error: { type: 'runtime-unavailable', message: 'The worktree directory is not writable.' },
     });
   });
   it('refuses worktree automations when the repository has no remotes', async () => {
@@ -222,7 +227,6 @@ describe('buildAutomationDeployment', () => {
     mocks.rows.push([
       {
         base: JSON.stringify({ baseRemote: 'origin', pushRemote: 'fork' }),
-        shareable: JSON.stringify({}),
       },
     ]);
     mocks.getRepoFacts.mockResolvedValue({
@@ -245,7 +249,6 @@ describe('buildAutomationDeployment', () => {
     mocks.rows.push([
       {
         base: JSON.stringify({ baseRemote: 'origin', pushRemote: 'fork' }),
-        shareable: JSON.stringify({}),
       },
     ]);
     mocks.getRepoFacts.mockResolvedValue({

@@ -22,9 +22,7 @@ export type CreateAsyncCacheOptions<K, T> = {
   onError?: (error: unknown, key: string) => void;
 };
 
-type Entry<K, T> = {
-  key: K;
-  generation: number;
+type Entry<T> = {
   value: T | undefined;
   hasValue: boolean;
   expiresAt: number;
@@ -40,7 +38,7 @@ export function createAsyncCache<K, T>(options: CreateAsyncCacheOptions<K, T>): 
   const ttlMs = Math.max(0, options.ttlMs ?? 0);
   const maxEntries = Math.max(1, options.maxEntries ?? Number.POSITIVE_INFINITY);
   const now = (): number => clock.now();
-  const entries = new Map<string, Entry<K, T>>();
+  const entries = new Map<string, Entry<T>>();
   let disposed = false;
   let disposePromise: Promise<void> | undefined;
 
@@ -56,7 +54,11 @@ export function createAsyncCache<K, T>(options: CreateAsyncCacheOptions<K, T>): 
       const keyId = options.key(key);
       const entry = entries.get(keyId);
       if (entry?.promise) return entry.promise;
-      if (entry?.hasValue && entry.expiresAt > now()) return Promise.resolve(entry.value as T);
+      if (entry?.hasValue && entry.expiresAt > now()) {
+        // A hit makes the entry the most recently used, so eviction drops colder keys first.
+        touch(keyId, entry);
+        return Promise.resolve(entry.value as T);
+      }
       return load(keyId, key, entry);
     },
     refresh(key): Promise<T> {
@@ -77,18 +79,17 @@ export function createAsyncCache<K, T>(options: CreateAsyncCacheOptions<K, T>): 
     set(key, value): void {
       assertOpen();
       const keyId = options.key(key);
-      const existing = entries.get(keyId);
-      const entry: Entry<K, T> = {
-        key,
-        generation: (existing?.generation ?? 0) + 1,
+      const entry: Entry<T> = {
         value,
         hasValue: true,
         expiresAt: expiresAt(),
         run: undefined,
         promise: undefined,
       };
+      // Re-insert so an overwritten key moves to the most recently used end.
+      entries.delete(keyId);
       entries.set(keyId, entry);
-      evictOverflow();
+      evictOverflow(keyId);
     },
     invalidate(key): void {
       const keyId = options.key(key);
@@ -108,11 +109,8 @@ export function createAsyncCache<K, T>(options: CreateAsyncCacheOptions<K, T>): 
     },
   };
 
-  function load(keyId: string, key: K, existing: Entry<K, T> | undefined): Promise<T> {
-    const generation = (existing?.generation ?? 0) + 1;
-    const entry: Entry<K, T> = {
-      key,
-      generation,
+  function load(keyId: string, key: K, existing: Entry<T> | undefined): Promise<T> {
+    const entry: Entry<T> = {
       value: existing?.value,
       hasValue: false,
       expiresAt: 0,
@@ -127,14 +125,14 @@ export function createAsyncCache<K, T>(options: CreateAsyncCacheOptions<K, T>): 
       .value()
       .then((value) => {
         if (disposed) throw new Error('AsyncCache is disposed');
-        if (entries.get(keyId) !== entry || entry.generation !== generation) return value;
+        if (entries.get(keyId) !== entry) return value;
         entry.value = value;
         entry.hasValue = true;
         entry.expiresAt = expiresAt();
         entry.run = undefined;
         entry.promise = undefined;
         touch(keyId, entry);
-        evictOverflow();
+        evictOverflow(keyId);
         return value;
       })
       .catch((error: unknown) => {
@@ -150,21 +148,17 @@ export function createAsyncCache<K, T>(options: CreateAsyncCacheOptions<K, T>): 
     return now() + ttlMs;
   }
 
-  function touch(keyId: string, entry: Entry<K, T>): void {
+  function touch(keyId: string, entry: Entry<T>): void {
     entries.delete(keyId);
     entries.set(keyId, entry);
   }
 
-  function evictOverflow(): void {
-    while (entries.size > maxEntries) {
-      const oldest = entries.keys().next().value;
-      if (oldest === undefined) return;
-      const entry = entries.get(oldest);
-      if (entry?.promise) {
-        touch(oldest, entry);
-        return;
-      }
-      entries.delete(oldest);
+  function evictOverflow(keepKeyId?: string): void {
+    if (entries.size <= maxEntries) return;
+    for (const [keyId, entry] of entries) {
+      if (entries.size <= maxEntries) return;
+      if (entry.promise || keyId === keepKeyId) continue;
+      entries.delete(keyId);
     }
   }
 

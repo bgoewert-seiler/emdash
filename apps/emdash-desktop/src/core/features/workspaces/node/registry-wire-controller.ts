@@ -3,6 +3,7 @@ import { isLocalHostRef, type HostRef } from '@emdash/core/primitives/host/api';
 import type {
   CreateWorkspaceError,
   CreateWorktreeError,
+  DeleteWorkspaceError,
   WorkspaceNotFoundError,
   WorkspaceRecord,
 } from '@emdash/core/runtimes/workspace-registry/api';
@@ -26,6 +27,7 @@ import {
   decodeWorkspaceHost,
   retryWorkspaceRemoval,
 } from '@core/features/workspaces/node/operations/removal-affordances';
+import { isContractMismatch } from '@core/primitives/wire/api/contract-mismatch';
 import type { WorkspaceConfig, WorkspaceMirrorRow } from '@core/primitives/workspaces/api';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
@@ -85,10 +87,12 @@ export function createWorkspaceRegistryWireController(
             workspaceId: mintId(),
             repositoryId: spec.repositoryId,
             branch: spec.branch,
-            baseRef: spec.baseRef,
             path: spec.path,
             preservePatterns: spec.preservePatterns ?? [],
+            ...(spec.baseRef !== undefined && { baseRef: spec.baseRef }),
             ...(spec.publish !== undefined && { publish: spec.publish }),
+            ...(spec.untrusted !== undefined && { untrusted: spec.untrusted }),
+            ...(spec.gitSetup !== undefined && { gitSetup: spec.gitSetup }),
           });
           if (result.success) {
             const claimed = claimMirrorRow(options.db, host, result.data, config);
@@ -105,11 +109,15 @@ export function createWorkspaceRegistryWireController(
       withRegistry(host, (registry) => registry.deactivateWorkspace({ workspaceId })),
 
     deleteWorkspace: ({ host, workspaceId }) =>
-      withRegistry(host, (registry) => registry.deleteWorkspace({ workspaceId })),
+      withRegistry(host, (registry) =>
+        refusalAsRemoveFailed(registry.deleteWorkspace({ workspaceId }))
+      ),
 
     deleteWorktree: ({ host, workspaceId, deleteBranch }) =>
       withRegistry(host, (registry) =>
-        registry.deleteWorktree({ workspaceId, deleteBranch: deleteBranch ?? false })
+        refusalAsRemoveFailed(
+          registry.deleteWorktree({ workspaceId, deleteBranch: deleteBranch ?? false })
+        )
       ),
 
     refresh: ({ host, workspaceId }) =>
@@ -144,6 +152,23 @@ export function createWorkspaceRegistryWireController(
     abandonWorkspaceRemoval: async ({ workspaceId }) =>
       abandonWorkspaceRemoval(options.db, options.sweep, workspaceId),
   });
+}
+
+/** A removal refused because the Host is too old is a typed failure, not a thrown call. */
+async function refusalAsRemoveFailed<E>(
+  removal: Promise<Result<void, E>>
+): Promise<Result<void, E | DeleteWorkspaceError>> {
+  try {
+    return await removal;
+  } catch (error) {
+    if (!isContractMismatch(error)) throw error;
+    return err({
+      type: 'remove-failed',
+      stage: 'teardown',
+      class: 'terminal',
+      message: error.message,
+    });
+  }
 }
 
 async function listWorkspaces(

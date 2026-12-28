@@ -7,6 +7,7 @@ import {
   planExecutableLaunch,
   planShellLaunch,
   toChildProcessLaunch,
+  withWindowsSafeExeSearchEnv,
   type FileExists,
   type ProcessTreeTerminator,
 } from '#primitives/exec/node';
@@ -147,12 +148,13 @@ export class ChildAcpProcessHost implements AcpRuntimeProcessHost {
     cwd: string;
   }): Promise<AcpProcessHandle> {
     const platform = this.options.platform ?? process.platform;
+    const env = platform === 'win32' ? withWindowsSafeExeSearchEnv(spec.env, platform) : spec.env;
     const plan = planExecutableLaunch({
       platform,
       command: spec.command,
       args: spec.args,
       cwd: spec.cwd,
-      env: spec.env,
+      env,
       fileExists: this.options.fileExists,
     });
     const launch = toChildProcessLaunch(plan.invocation);
@@ -160,14 +162,17 @@ export class ChildAcpProcessHost implements AcpRuntimeProcessHost {
     const child = spawn(launch.executable, launch.args, {
       cwd: plan.cwd,
       detached: platform !== 'win32',
-      env: spec.env,
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
     });
+    const spawnError = captureSpawnError(child);
     if (!child.stdin || !child.stdout) {
-      throw new Error('ChildAcpProcessHost: failed to spawn process - no stdio streams');
+      const error = await spawnError.orNextTick();
+      throw spawnFailure('ChildAcpProcessHost: failed to spawn process', error);
     }
+    spawnError.dispose();
     return new ChildProcessHandle(child, platform);
   }
 
@@ -177,15 +182,16 @@ export class ChildAcpProcessHost implements AcpRuntimeProcessHost {
     cwd: string;
   }): Promise<AcpTerminalProcess> {
     const platform = this.options.platform ?? process.platform;
+    const env = platform === 'win32' ? withWindowsSafeExeSearchEnv(spec.env, platform) : spec.env;
     const invocation =
       spec.command.kind === 'shell-line'
-        ? planShellLaunch({ platform, commandLine: spec.command.commandLine, env: spec.env })
+        ? planShellLaunch({ platform, commandLine: spec.command.commandLine, env })
         : planExecutableLaunch({
             platform,
             command: spec.command.command,
             args: spec.command.args,
             cwd: spec.cwd,
-            env: spec.env,
+            env,
             fileExists: this.options.fileExists,
           }).invocation;
     const launch = toChildProcessLaunch(invocation);
@@ -193,16 +199,51 @@ export class ChildAcpProcessHost implements AcpRuntimeProcessHost {
     const child = spawn(launch.executable, launch.args, {
       cwd: spec.cwd,
       detached: platform !== 'win32',
-      env: spec.env,
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
     });
+    const spawnError = captureSpawnError(child);
     if (!child.stdout) {
-      throw new Error('ChildAcpProcessHost: failed to spawn terminal - no stdout stream');
+      const error = await spawnError.orNextTick();
+      throw spawnFailure('ChildAcpProcessHost: failed to spawn terminal', error);
     }
+    spawnError.dispose();
     const terminal = new ChildTerminalProcess(child, platform);
     await terminal.ready;
     return terminal;
   }
+}
+
+function captureSpawnError(child: ReturnType<typeof spawn>): {
+  orNextTick: () => Promise<Error | undefined>;
+  dispose: () => void;
+} {
+  let settled = false;
+  let resolveError: (error: Error) => void = () => {};
+  const error = new Promise<Error>((resolve) => {
+    resolveError = resolve;
+  });
+  const listener = (value: Error) => {
+    settled = true;
+    resolveError(value);
+  };
+  child.once('error', listener);
+  return {
+    orNextTick: async () => {
+      if (settled) return error;
+      return Promise.race([
+        error,
+        new Promise<undefined>((resolve) => setImmediate(() => resolve(undefined))),
+      ]);
+    },
+    dispose: () => child.removeListener('error', listener),
+  };
+}
+
+function spawnFailure(prefix: string, error: Error | undefined): Error {
+  if (!error) return new Error(`${prefix} - no stdio streams`);
+  const code = (error as Error & { code?: unknown }).code;
+  return new Error(`${prefix} - ${error.message}${typeof code === 'string' ? ` (${code})` : ''}`);
 }

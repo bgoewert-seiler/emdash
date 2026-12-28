@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { err, ok, type Result } from '@emdash/shared';
 import { KeyedMutex } from '@emdash/shared/concurrency';
@@ -17,6 +16,7 @@ import {
   type Family,
   type Query,
 } from '@emdash/wire/state';
+import { emdashExecutableConfig } from '#primitives/emdash-config/api';
 import type { EnvSource } from '#primitives/exec/api';
 import type { PathProfile } from '#primitives/path/api';
 import type { StoreHandle } from '#primitives/sqlite-store/api';
@@ -28,6 +28,7 @@ import { ConfigModel } from '#services/config-model/node';
 import { workspaceRegistryContract } from '../api/contract';
 import type {
   ActivateWorkspaceError,
+  ApproveTeamConfigError,
   CleanArtifactsError,
   CreateWorkspaceError,
   CreateWorktreeError,
@@ -40,6 +41,7 @@ import type {
 } from '../api/errors';
 import type {
   ActivateWorkspaceInput,
+  ApproveTeamConfigInput,
   CleanArtifactsInput,
   CreateWorkspaceInput,
   CreateWorktreeInput,
@@ -53,9 +55,9 @@ import type {
   ProjectConfigState,
   RefreshWorkspacesInput,
   RetryStepInput,
+  RevokeTeamConfigApprovalInput,
   RunScriptInput,
   UpdateWorktreeInput,
-  WorkspaceGitSetup,
   WorkspaceLifecycleStep,
   WorkspaceLifecycleStepId,
   WorkspaceRecord,
@@ -68,11 +70,16 @@ import { WorkspaceActivationManager, type WorkspaceDeactivationResult } from './
 import { BackgroundStepRunner } from './background-steps';
 import { readWorkspaceConfig, type WorkspaceConfigEntry } from './config-model';
 import { executeCreateWorktree } from './create-worktree';
-import { executeDeleteWorktree, isCreatedByRegistry } from './delete-worktree';
+import {
+  executeDeleteWorktree,
+  isCreatedByRegistry,
+  replacedWorktreeRefusal,
+} from './delete-worktree';
 import { createRegistryGitContext, type RegistryGitContext } from './git-context';
 import {
   canonicalizeWorkspacePath,
   inspectWorkspacePath,
+  isDirectory,
   type PathInspector,
 } from './inspect-path';
 import {
@@ -94,8 +101,12 @@ import {
   applyPersonalProjectConfigPatch,
   collectProjectConfigSources,
   resolveProjectConfig,
+  TEAM_CONFIG_PENDING_MESSAGE,
+  teamConfigDigest,
+  withheldTeamScripts,
   type ProjectConfigHostDefaults,
 } from './project-config';
+import { branchNameForRef, listRemoteNames } from './remote-names';
 import { listRepositoryWorktrees, observeWorkspaceGit } from './scan/observe-git';
 import { RegistryScanner, type RegistryScannerDeps, type ScanLanding } from './scan/scanner';
 import type { ScanRequest, ScanTarget } from './scan/scheduler';
@@ -136,8 +147,6 @@ export type WorkspaceRegistryRuntimeOptions = {
    * always builds the real scanner from the same landing and deps.
    */
   createScanner?: (landing: ScanLanding, deps: RegistryScannerDeps) => RegistryScanner;
-  /** Invoked after every records change; the component points the scheduler at it. */
-  onRecordsChanged?: () => void;
   /** deactivateWorkspace's session-plane step; the component builds it from the session runtimes. */
   killSessions?: SessionKiller;
   /** updateWorktree's "active" guard probe; the component builds it from the same runtimes. */
@@ -246,7 +255,6 @@ export class WorkspaceRegistryRuntime {
     this.usage = new WorkspaceUsageCache({ clock: this.clock });
     this.inspector = options.inspector ?? ((path) => inspectWorkspacePath(path, env));
     this.gitContext = options.gitContext ?? createRegistryGitContext({ env });
-    this.onRecordsChanged = options.onRecordsChanged;
     this.store = new WorkspaceRecordStore(options.handle, options.pathProfile);
     this.attachments = new OwnedAttachments({
       kind: 'workspace',
@@ -369,7 +377,11 @@ export class WorkspaceRegistryRuntime {
       resolveLifecycleConfig: async (id) => {
         await this.bootConfigHydration;
         const resolved = await this.resolveProjectConfigFor(id);
+        const untrusted = this.store.get(id) ? isUntrustedWorkspace(this.store.get(id)!) : false;
         return {
+          untrusted,
+          // Approval would not make an untrusted worktree run them, so it is not the reason.
+          withheldScripts: resolved && !untrusted ? withheldTeamScripts(resolved) : [],
           scripts: {
             prepare: resolved?.resolved.prepare?.value,
             setup: resolved?.resolved.setup?.value,
@@ -569,16 +581,36 @@ export class WorkspaceRegistryRuntime {
     return this.workspaceClaims.runExclusive(input.workspaceId, async () => {
       const current = this.store.get(input.workspaceId);
       if (!current) return ok(undefined);
+      const unfinishedBranch =
+        current.lastCreateOutcome?.status === 'succeeded' ? null : current.creation?.branch;
+      // Before the teardown script: it would run in whatever the path leads to now.
+      const replaced = await replacedWorktreeRefusal({
+        git: this.gitContext,
+        worktreePath: current.path,
+        gitAdminName: current.gitAdminName,
+        unfinishedBranch,
+      });
+      if (replaced !== null) {
+        return err(
+          await this.recordRemovalFailure(input.workspaceId, {
+            stage: 'remove',
+            class: 'terminal',
+            message: replaced,
+          })
+        );
+      }
       const teardownFailure = await this.deactivateForRemoval(current);
       if (teardownFailure) return err(teardownFailure);
       const result = await executeDeleteWorktree({
         git: this.gitContext,
         repositoryPath,
         worktreePath: current.path,
-        deleteBranch: input.deleteBranch,
-        branchHint: current.git?.branch ?? current.creation?.branch ?? null,
+        branchToDelete: input.deleteBranch
+          ? (current.creation?.branch ?? input.branch ?? null)
+          : null,
         createdByRegistry: isCreatedByRegistry(current),
         gitAdminName: current.gitAdminName,
+        unfinishedBranch,
         otherWorkspacePaths: this.store
           .list()
           .flatMap((other) => (other.id === current.id ? [] : [other.path])),
@@ -607,9 +639,9 @@ export class WorkspaceRegistryRuntime {
    * `gitSetup` is deliberately never read — instruction-as-input is what makes
    * pre-model workspaces updatable. Held under the per-workspace claim like the other
    * mutators; the executor takes the per-worktree writer lock around guards + fetch +
-   * ff-only so scans never observe a torn checkout. "Active" means live sessions under
-   * the worktree path — exactly the set deactivateWorkspace would kill — consulted
-   * through the session-count seam. A success writes nothing durable; the trailing
+   * ff-only so scans never observe a torn checkout. "Active" means the
+   * session-count seam reports at least one session under the worktree path (suspended
+   * ACP sessions are not counted). A success writes nothing durable; the trailing
    * deliberate scan feeds the observation (and the desktop's drift state).
    */
   updateWorktree(input: UpdateWorktreeInput): Promise<Result<void, UpdateWorktreeError>> {
@@ -842,10 +874,6 @@ export class WorkspaceRegistryRuntime {
     return created;
   }
 
-  refresh(input: RefreshWorkspacesInput): Promise<Result<void, WorkspaceNotFoundError>> {
-    return this.executeRefresh(input);
-  }
-
   async getProjectConfig(
     input: GetProjectConfigInput
   ): Promise<Result<ProjectConfigState, WorkspaceNotFoundError>> {
@@ -893,6 +921,82 @@ export class WorkspaceRegistryRuntime {
     await this.settleProjectConfigsForProjectRoot(projectRootId);
     const state = await this.resolveProjectConfigFor(input.workspaceId);
     return state ? ok(state) : err({ type: 'workspace-not-found', workspaceId: input.workspaceId });
+  }
+
+  async approveTeamConfig(
+    input: ApproveTeamConfigInput
+  ): Promise<Result<ProjectConfigState, ApproveTeamConfigError>> {
+    await this.bootConfigHydration;
+    const approved = await this.enqueue(
+      async (): Promise<Result<string, ApproveTeamConfigError>> => {
+        const projectRoot = this.presentProjectRoot(input.workspaceId);
+        if (!projectRoot) {
+          return err({ type: 'workspace-not-found', workspaceId: input.workspaceId });
+        }
+        // Read the file itself: the live model keeps its last good value when a read fails
+        // and may join a read that started earlier, so neither can back an approval.
+        let entry: WorkspaceConfigEntry;
+        try {
+          entry = await readWorkspaceConfig(projectRoot.path);
+        } catch (error) {
+          return err({
+            type: 'team-config-unreadable',
+            message: `Could not read .emdash.json: ${errorMessage(error)}`,
+          });
+        }
+        if (entry.parseError) {
+          return err({
+            type: 'team-config-unreadable',
+            message: 'Could not parse .emdash.json',
+          });
+        }
+        await this.refreshConfig(projectRoot.id, projectRoot.path);
+        if (teamConfigDigest(emdashExecutableConfig(entry.config)) !== input.digest) {
+          return err({
+            type: 'team-config-changed',
+            message: 'The commands in .emdash.json changed. Review them again before approving.',
+          });
+        }
+        this.store.updatePersonalConfig(projectRoot.id, {
+          ...this.store.getPersonalConfig(projectRoot.id),
+          approvedTeamConfigDigest: input.digest,
+        });
+        this.invalidateProjectConfigForProjectRoot(projectRoot.id);
+        return ok(projectRoot.id);
+      }
+    );
+    if (!approved.success) return approved;
+    await this.settleProjectConfigsForProjectRoot(approved.data);
+    const state = await this.resolveProjectConfigFor(input.workspaceId);
+    return state ? ok(state) : err({ type: 'workspace-not-found', workspaceId: input.workspaceId });
+  }
+
+  async revokeTeamConfigApproval(
+    input: RevokeTeamConfigApprovalInput
+  ): Promise<Result<ProjectConfigState, WorkspaceNotFoundError>> {
+    const projectRootId = await this.enqueue(() => {
+      const record = this.store.get(input.workspaceId);
+      const projectRoot = record ? this.projectRootFor(record) : null;
+      if (!projectRoot) return null;
+      const { approvedTeamConfigDigest: _revoked, ...personalConfig } =
+        this.store.getPersonalConfig(projectRoot.id);
+      this.store.updatePersonalConfig(projectRoot.id, personalConfig);
+      this.invalidateProjectConfigForProjectRoot(projectRoot.id);
+      return projectRoot.id;
+    });
+    if (!projectRootId) {
+      return err({ type: 'workspace-not-found', workspaceId: input.workspaceId });
+    }
+    await this.bootConfigHydration;
+    await this.settleProjectConfigsForProjectRoot(projectRootId);
+    const state = await this.resolveProjectConfigFor(input.workspaceId);
+    return state ? ok(state) : err({ type: 'workspace-not-found', workspaceId: input.workspaceId });
+  }
+
+  private presentProjectRoot(workspaceId: string): DurableWorkspaceRecord | null {
+    const record = this.store.get(workspaceId);
+    const projectRoot = record ? this.projectRootFor(record) : null;
+    return projectRoot?.observedStatus === 'present' ? projectRoot : null;
   }
 
   async importLegacyLifecycleSettings(
@@ -1142,11 +1246,6 @@ export class WorkspaceRegistryRuntime {
     return inspection.kind === 'worktree' ? inspection.repositoryPath : null;
   }
 
-  /** Scheduler entry point; the pass bodies live on the scanner. */
-  executeScanRequest(request: ScanRequest): Promise<void> {
-    return this.scanner.executeScanRequest(request);
-  }
-
   /** The scheduler's view of the registry: present paths to watch, staleness to bound. */
   scanTargets(): ScanTarget[] {
     return this.store.list().map((record) => ({
@@ -1265,11 +1364,17 @@ export class WorkspaceRegistryRuntime {
     const existing = this.store.get(input.workspaceId);
     if (existing) {
       const spec = existing.creation;
+      /**
+       * Replay-identity comparison of two gitSetup blocks, key-order independent: durable
+       * records round-trip through JSON, so the stable serialized form is compared instead
+       * of the raw objects.
+       */
       const matches =
         spec !== null &&
         spec.branch === input.branch &&
         spec.baseRef === (input.baseRef ?? null) &&
-        sameGitSetup(spec.gitSetup, input.gitSetup) &&
+        stableStringify(spec.gitSetup) === stableStringify(input.gitSetup) &&
+        Boolean(spec.untrusted) === Boolean(input.untrusted) &&
         this.store.pathsEqual(existing.path, path.resolve(input.path)) &&
         existing.parentId === input.repositoryId;
       if (!matches) {
@@ -1326,6 +1431,7 @@ export class WorkspaceRegistryRuntime {
         baseRef: input.baseRef ?? null,
         requestedPath: input.path,
         ...(input.gitSetup !== undefined ? { gitSetup: input.gitSetup } : {}),
+        ...(input.untrusted !== undefined ? { untrusted: input.untrusted } : {}),
       },
       lastCreateOutcome: { status: 'started', at: now },
       lifecycle: null,
@@ -1464,6 +1570,13 @@ export class WorkspaceRegistryRuntime {
     await this.bootConfigHydration;
     const resolved = await this.resolveProjectConfigFor(record.id);
     const command = resolved?.resolved[input.script]?.value;
+    if (
+      resolved &&
+      !isUntrustedWorkspace(record) &&
+      withheldTeamScripts(resolved).includes(input.script)
+    ) {
+      return err({ type: 'script-not-configured', message: TEAM_CONFIG_PENDING_MESSAGE });
+    }
     if (!command) {
       return err({
         type: 'script-not-configured',
@@ -1568,9 +1681,16 @@ export class WorkspaceRegistryRuntime {
     const branch = record.git?.branch ?? record.creation?.branch;
     // 'origin/main' → 'main': EMDASH_DEFAULT_BRANCH is a branch name, not a ref.
     const baseRef = record.creation?.baseRef;
-    const defaultBranch = baseRef?.includes('/')
-      ? baseRef.slice(baseRef.indexOf('/') + 1)
-      : baseRef;
+    let defaultBranch = baseRef;
+    if (baseRef && repositoryPath) {
+      try {
+        const remotes = await listRemoteNames(this.gitContext.exec(repositoryPath));
+        defaultBranch = branchNameForRef(baseRef, remotes);
+      } catch {
+        // Script facts are observational. Keep the local ref intact if Git's
+        // remote list is temporarily unavailable.
+      }
+    }
     return {
       workspaceId: record.id,
       ...(repositoryPath !== null ? { repositoryPath } : {}),
@@ -1689,14 +1809,8 @@ export class WorkspaceRegistryRuntime {
   // lands here is re-validated against the live store on the mutation lane.
   // -------------------------------------------------------------------------
 
-  /**
-   * The refresh verb's body; the scans run on the scanner's lane, and existence is
-   * judged there too — a record deleted while earlier scans drain reads as not found,
-   * exactly as it did before the extraction.
-   */
-  private async executeRefresh(
-    input: RefreshWorkspacesInput
-  ): Promise<Result<void, WorkspaceNotFoundError>> {
+  /** Runs the refresh scan and reports a missing targeted workspace. */
+  async refresh(input: RefreshWorkspacesInput): Promise<Result<void, WorkspaceNotFoundError>> {
     if (input.workspaceId !== undefined) {
       const scanned = await this.scanner.scanRecord(input.workspaceId);
       if (!scanned) {
@@ -1725,7 +1839,7 @@ export class WorkspaceRegistryRuntime {
     return this.enqueue(() => {
       const current = this.store.get(id);
       if (!current) return;
-      this.saveRecord({ ...current, ...patch } as DurableWorkspaceRecord, now, {
+      this.saveRecord({ ...current, ...patch }, now, {
         deferPublish: true,
       });
     });
@@ -1778,15 +1892,22 @@ export class WorkspaceRegistryRuntime {
    * failure degrades to the empty config plus a visible notice; a change republishes
    * the record so the wire summary stays fresh.
    */
-  private async refreshConfig(id: string, workspacePath: string): Promise<WorkspaceConfigEntry> {
+  private async refreshConfig(id: string, workspacePath: string): Promise<void> {
     try {
-      return await this.configs.refresh(id, workspacePath);
+      await this.configs.refresh(id, workspacePath);
     } catch (error) {
       this.logger.warn?.(`config refresh for '${workspacePath}' failed; keeping last good value`, {
         error,
       });
-      return this.configs.get(id) ?? { config: {}, parseError: false };
+      return;
     }
+  }
+
+  /** The scheduler's config watch: rereads one present record's `.emdash.json`. */
+  async rereadConfigFile(id: string): Promise<void> {
+    if (this.disposed) return;
+    const record = this.store.get(id);
+    if (record?.observedStatus === 'present') await this.refreshConfig(record.id, record.path);
   }
 
   private async hydrateBootConfigs(): Promise<void> {
@@ -1795,11 +1916,7 @@ export class WorkspaceRegistryRuntime {
         .list()
         .filter((record) => record.observedStatus === 'present')
         .map(async (record) => {
-          try {
-            await this.refreshConfig(record.id, record.path);
-          } catch (error) {
-            this.logger.warn?.(`boot config hydration for '${record.path}' failed`, { error });
-          }
+          await this.refreshConfig(record.id, record.path);
         })
     );
   }
@@ -1809,26 +1926,22 @@ export class WorkspaceRegistryRuntime {
     if (!record) return null;
     const repository = this.projectRootFor(record);
     if (!repository) return null;
-    const projectRecords = this.store
-      .list()
-      .filter(
-        (candidate) => candidate.id === repository.id || candidate.parentId === repository.id
-      );
-    const entry = this.configs.get(record.id);
+    // Lifecycle configuration is owned by the project root. A worktree's own
+    // `.emdash.json` is never an execution input.
+    const entry = this.configs.get(repository.id);
     const personalConfig = this.store.getPersonalConfig(repository.id);
     const resolved = resolveProjectConfig({
       personalConfig,
       workspaceConfig: entry?.config ?? {},
       hostSettings: await this.getHostSettings(),
+      untrusted: isUntrustedWorkspace(record),
     });
     return {
       workspaceId: record.id,
       repositoryId: repository.id,
       ...resolved,
       personalConfig,
-      sources: collectProjectConfigSources(projectRecords, this.configs, (path) =>
-        this.store.pathKey(path)
-      ),
+      sources: collectProjectConfigSources(repository, this.configs),
       legacyDesktopSettingsMigrated: this.store.hasMigratedLegacyDesktopSettings(repository.id),
     };
   }
@@ -1927,10 +2040,10 @@ export class WorkspaceRegistryRuntime {
               : []),
           ],
         }),
-        { deferPublish: this.scanPublishBatchDepth > 0 }
+        { deferPublish: true }
       );
     } else if (record) {
-      this.publish(record, { deferPublish: this.scanPublishBatchDepth > 0 });
+      this.publish(record, { deferPublish: true });
     }
     const projectRoot = record ? this.projectRootFor(record) : null;
     if (projectRoot) this.invalidateProjectConfigForProjectRoot(projectRoot.id);
@@ -1952,7 +2065,7 @@ export class WorkspaceRegistryRuntime {
           },
         ],
       }),
-      { deferPublish: this.scanPublishBatchDepth > 0 }
+      { deferPublish: true }
     );
   }
 
@@ -1965,7 +2078,7 @@ export class WorkspaceRegistryRuntime {
         ...current,
         notices: current.notices.filter((notice) => notice.id !== 'config-unreadable'),
       }),
-      { deferPublish: this.scanPublishBatchDepth > 0 }
+      { deferPublish: true }
     );
   }
 
@@ -2087,7 +2200,10 @@ export class WorkspaceRegistryRuntime {
 
   private toWire(record: DurableWorkspaceRecord): WorkspaceRecord {
     const overlay = this.overlays.get(record.id);
-    const configEntry = this.configs.get(record.id);
+    const projectRoot = this.projectRootFor(record);
+    const configEntry = projectRoot
+      ? this.configs.get(projectRoot.id)
+      : this.configs.get(record.id);
     const config = configEntry
       ? {
           scripts: {
@@ -2121,11 +2237,12 @@ export class WorkspaceRegistryRuntime {
       };
       lifecycle = [...(lifecycle ?? []).filter((step) => step.id !== running.id), running];
     }
+    const notices = overlay ? overlay.notices : [];
     const runtime =
-      overlay !== undefined || lifecycle !== null
+      overlay !== undefined || lifecycle !== null || notices.length > 0
         ? {
             creation: overlay?.creation ?? null,
-            notices: overlay?.notices ?? [],
+            notices,
             activation: overlay?.activation ?? null,
             lifecycle,
           }
@@ -2160,26 +2277,11 @@ function errorMessage(error: unknown): string {
   return `${code}${error.message}`;
 }
 
-/**
- * Replay-identity comparison of two gitSetup blocks, key-order independent: durable
- * records round-trip through JSON, so a field-by-field canonical form is compared
- * instead of the raw objects.
- */
-function sameGitSetup(a?: WorkspaceGitSetup, b?: WorkspaceGitSetup): boolean {
-  const canonical = (setup?: WorkspaceGitSetup) =>
-    setup === undefined
-      ? null
-      : {
-          fetchBranch: setup.fetchBranch
-            ? { remote: setup.fetchBranch.remote, sourceRef: setup.fetchBranch.sourceRef }
-            : null,
-          upstream: setup.upstream
-            ? { remote: setup.upstream.remote, mergeRef: setup.upstream.mergeRef }
-            : null,
-          breadcrumb: setup.breadcrumb ? { prUrl: setup.breadcrumb.prUrl } : null,
-          followRef: setup.followRef ?? null,
-        };
-  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+function isUntrustedWorkspace(record: DurableWorkspaceRecord): boolean {
+  if (record.creation?.untrusted !== undefined) return record.creation.untrusted;
+  return /^refs\/(pull|merge-requests)\//.test(
+    record.creation?.gitSetup?.fetchBranch?.sourceRef ?? ''
+  );
 }
 
 /** The change-detection view of a record: everything except the bookkeeping stamps. */
@@ -2193,17 +2295,8 @@ function recordEssence(
 /**
  * Key-order-independent equality of two records' change-detection essence: a stored
  * record round-trips through JSON in zod parse order while a scan result is built as
- * a literal, so key order must never masquerade as a change (the {@link sameGitSetup}
- * precedent). Exported for saveRecord's unit test only.
+ * a literal, so key order must never masquerade as a change. Exported for saveRecord's unit test only.
  */
 export function sameRecordEssence(a: DurableWorkspaceRecord, b: DurableWorkspaceRecord): boolean {
   return stableStringify(recordEssence(a)) === stableStringify(recordEssence(b));
-}
-
-async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await fs.stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
 }

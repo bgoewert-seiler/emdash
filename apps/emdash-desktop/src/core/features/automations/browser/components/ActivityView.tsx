@@ -1,4 +1,5 @@
 import { formatHostRef, LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
+import type { AutomationRun, AutomationRunStatus } from '@emdash/core/runtimes/automations/api';
 import { createScope } from '@emdash/shared/concurrency';
 import { AgentStatus as AgentStatusUi, EmptyState } from '@emdash/ui/react/components';
 import { CollectionToolbar } from '@emdash/ui/react/patterns';
@@ -16,11 +17,7 @@ import {
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useState } from 'react';
-import {
-  isAutomationRunAdoptable,
-  type AutomationRun,
-  type AutomationRunStatus,
-} from '@core/features/automations/api/automation-run';
+import { isAutomationRunAdoptable } from '@core/features/automations/api/automation-run';
 import { getAutomationRunStore } from '@core/features/automations/browser/automation-run-store';
 import { useAutomationRunActions } from '@core/features/automations/browser/use-automation-run-actions';
 import { conversationsContract } from '@core/features/conversations/api';
@@ -456,7 +453,7 @@ export const ActivityView = observer(function ActivityView({
   return (
     <div className="flex w-full flex-col gap-4">
       {errors.length > 0 && (
-        <div className="bg-destructive/10 text-destructive flex items-center gap-2 rounded-md px-3 py-2 text-xs">
+        <div className="flex items-center gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
           <AlertCircle className="size-4 shrink-0" />
           <span>Failed to load run history for some automations.</span>
         </div>
@@ -685,7 +682,7 @@ export const ActivityRow = observer(function ActivityRow({
 
       {/* Error message if failed */}
       {run.error && (
-        <div className="bg-destructive/10 text-destructive rounded px-2.5 py-1 text-xs">
+        <div className="rounded bg-destructive/10 px-2.5 py-1 text-xs text-destructive">
           {formatRunError(run.error)}
         </div>
       )}

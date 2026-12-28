@@ -21,9 +21,10 @@ import { ProjectSettingsFooter } from './project-settings-footer';
 import { BaseProjectSettingsSection } from './sections/base-project-settings-section';
 import { ShareableSettingsSection } from './sections/shareable-project-settings-section';
 import { TodosSection } from './sections/todos-section';
+import type { TeamConfigApprovalActions } from './team-config-approval';
 import { useProjectSettingsForm } from './use-project-settings-form';
 
-export interface ProjectSettingsFormProps {
+export interface ProjectSettingsFormProps extends TeamConfigApprovalActions {
   projectId: string;
   projectType: Project['type'];
   domains: ProjectSettingsDomains;
@@ -55,6 +56,8 @@ export const ProjectSettingsForm = observer(function ProjectSettingsForm({
   save,
   writeConfigToRepo,
   migrateProjectConfig,
+  approveTeamConfig,
+  revokeTeamConfigApproval,
 }: ProjectSettingsFormProps) {
   const repo = getGitRepositoryStore(projectId);
   const remotes = repo?.remotes ?? EMPTY_REMOTES;
@@ -115,6 +118,7 @@ export const ProjectSettingsForm = observer(function ProjectSettingsForm({
               lifecycleForm={formModel.form.lifecycle}
               fileHandlingForm={formModel.form.fileHandling}
               environmentForm={formModel.form.environment}
+              environmentError={formModel.environmentError}
               updateLifecycle={formModel.updateLifecycle}
               updateFileHandling={formModel.updateFileHandling}
               updateEnvironment={formModel.updateEnvironment}
@@ -125,12 +129,15 @@ export const ProjectSettingsForm = observer(function ProjectSettingsForm({
               importDisabled={formModel.importDisabled}
               openImportConfigModal={formModel.openImportConfigModal}
               hostActionReason={hostActionReason}
+              approveTeamConfig={approveTeamConfig}
+              revokeTeamConfigApproval={revokeTeamConfigApproval}
             />
           )}
         </Field.Group>
       </div>
       <ProjectSettingsFooter
         dirty={formModel.dirty}
+        invalid={formModel.environmentError !== null}
         saveStatus={formModel.saveStatus}
         canShareConfig={formModel.canShareConfig}
         shareDisabled={formModel.shareDisabled}

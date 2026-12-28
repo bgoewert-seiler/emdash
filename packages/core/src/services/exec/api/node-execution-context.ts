@@ -1,22 +1,22 @@
 import { spawn } from 'node:child_process';
 import { classifySpawnPurpose, recordSpawn } from '@emdash/shared/perf';
-import type { EnvSource } from '#primitives/exec/api';
+import type {
+  EnvSource,
+  ExecContextOptions,
+  ExecStreamingResult,
+  IExecutionContext,
+} from '#primitives/exec/api';
 import {
   createChildProcessTreeTerminator,
   planExecutableLaunch,
   toChildProcessLaunch,
+  withWindowsSafeExeSearchEnv,
   type FileExists,
 } from '#primitives/exec/node';
 import { createBoundExec } from './bound-exec';
-import type {
-  ExecContextOptions,
-  ExecStreamingResult,
-  IExecutionContext,
-} from './execution-context';
 import type { ExecResult } from './types';
 
 export type NodeExecutionContextOptions = {
-  root?: string;
   env?: NodeJS.ProcessEnv | EnvSource;
   refreshShellEnv?: () => Promise<void>;
   platform?: NodeJS.Platform;
@@ -24,16 +24,12 @@ export type NodeExecutionContextOptions = {
 };
 
 export class NodeExecutionContext implements IExecutionContext {
-  readonly supportsLocalSpawn = true;
-  readonly root: string;
-
   private readonly lifetime = new AbortController();
   private readonly refreshShellEnvDelegate: (() => Promise<void>) | undefined;
   private readonly platform: NodeJS.Platform;
   private readonly fileExists: FileExists | undefined;
 
   constructor(options: NodeExecutionContextOptions = {}) {
-    this.root = options.root ?? '';
     this.env = options.env;
     this.refreshShellEnvDelegate = options.refreshShellEnv;
     this.platform = options.platform ?? process.platform;
@@ -52,7 +48,7 @@ export class NodeExecutionContext implements IExecutionContext {
     if (signal.aborted) throw abortReason(signal);
     return createBoundExec({
       file: command,
-      cwd: this.root || process.cwd(),
+      cwd: process.cwd(),
       env,
       platform: this.platform,
       fileExists: this.fileExists,
@@ -70,12 +66,14 @@ export class NodeExecutionContext implements IExecutionContext {
     opts: { signal?: AbortSignal } = {}
   ): Promise<ExecStreamingResult> {
     const env = await this.resolveEnv();
+    const spawnEnv =
+      this.platform === 'win32' ? withWindowsSafeExeSearchEnv(env, this.platform) : env;
     const plan = planExecutableLaunch({
       platform: this.platform,
       command,
       args,
-      cwd: this.root || undefined,
-      env,
+      cwd: undefined,
+      env: spawnEnv,
       fileExists: this.fileExists,
     });
     const launch = toChildProcessLaunch(plan.invocation);
@@ -90,7 +88,7 @@ export class NodeExecutionContext implements IExecutionContext {
       const child = spawn(launch.executable, launch.args, {
         cwd: plan.cwd,
         detached: this.platform !== 'win32',
-        env,
+        env: spawnEnv,
         windowsHide: true,
         windowsVerbatimArguments: launch.windowsVerbatimArguments,
       });

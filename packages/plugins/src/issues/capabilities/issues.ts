@@ -25,8 +25,6 @@ export const issueRequiredInputSchema = z.enum([
   'todoSettings',
 ]);
 
-export type IssueRequiredInput = z.infer<typeof issueRequiredInputSchema>;
-
 /** A project-level filter field the host shows in project settings, passed back as `issueFilter`. */
 const issueFilterDescriptorSchema = z.object({
   label: z.string().trim().min(1),

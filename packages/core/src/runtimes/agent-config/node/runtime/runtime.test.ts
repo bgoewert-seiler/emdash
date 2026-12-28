@@ -5,7 +5,6 @@ import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { ok } from '@emdash/shared';
 import { createScope } from '@emdash/shared/concurrency';
-import type { Logger } from '@emdash/shared/logger';
 import { noopLogger } from '@emdash/shared/logger';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { McpServer } from '#primitives/mcp/api';
@@ -27,18 +26,8 @@ import { FakePtySpawner } from '#services/pty/testing';
 import { AgentConfigRuntime } from './runtime';
 
 class FakeExecutionContext implements IExecutionContext {
-  readonly supportsLocalSpawn = true;
   readonly exec = vi.fn(
-    async (command: string, args: string[] = [], _opts: ExecContextOptions = {}) => {
-      if (command === 'which' && args[0] === 'fake-agent') {
-        return { stdout: '/opt/fake-agent\n', stderr: '' };
-      }
-      if (command === 'which' && args[0] === '-a' && args[1] === 'fake-agent') {
-        return { stdout: '/opt/fake-agent\n', stderr: '' };
-      }
-      if (command === 'realpath' && args[0]) {
-        return { stdout: `${args[0]}\n`, stderr: '' };
-      }
+    async (_command: string, _args: string[] = [], _opts: ExecContextOptions = {}) => {
       return { stdout: '', stderr: '' };
     }
   );
@@ -259,7 +248,7 @@ describe('AgentConfigRuntime', () => {
       expect(created.data[0]?.installId).toBe('reviewer');
       expect(created.data[0]?.description).toBe('Review code changes');
     }
-    expect(removed).toEqual(ok([]));
+    expect(removed).toEqual(ok({ skills: [], notice: undefined }));
     await runtime.dispose();
   });
 
@@ -337,7 +326,7 @@ describe('AgentConfigRuntime', () => {
     });
     const authCheckStatus = vi.fn(async (ctx: AgentAuthContext) => {
       const result = await ctx.exec(ctx.cli, ['status', 'hello world']);
-      expect(result.stdout).toContain('/d /s /c');
+      expect(result.stdout).toContain('/e:ON /v:OFF /d /c');
       expect(result.stdout).toContain('fake-agent.cmd');
       expect(result.stdout).toContain('hello world');
       expect(ctx.env).not.toHaveProperty('UNSAFE_ENV');
@@ -423,6 +412,28 @@ describe('AgentConfigRuntime', () => {
       expect(runtime.sendLoginInput('claude', 'code\n').success).toBe(false);
     });
     await runtime.dispose();
+  });
+
+  it('keeps a running re-login across an authenticated probe until its exit is refreshed', async ({
+    onTestFinished,
+  }) => {
+    const ptySpawner = makePtySpawner();
+    const { runtime } = makeRuntime({
+      ptySpawner,
+      authCheckStatus: async () => ({ kind: 'authenticated' }),
+    });
+    onTestFinished(() => runtime.dispose());
+    await runtime.refreshAuthStatus('claude');
+    await runtime.startLogin('claude', 'login');
+    const auth = () => runtime.install.getAuth('claude');
+    await runtime.refreshAuthStatus('claude');
+    expect(auth().login?.exit).toBeNull();
+    const exit = { exitCode: 0, signal: null };
+    ptySpawner.processes[0]!.emitExit(exit);
+    expect(auth().login?.exit).toEqual(exit);
+    await vi.waitFor(() =>
+      expect(auth()).toEqual({ status: { kind: 'authenticated' }, login: null })
+    );
   });
 
   it('deduplicates concurrent auth status refreshes', async () => {
@@ -571,8 +582,7 @@ describe('AgentConfigRuntime', () => {
     expect(runtime.install.getAuth('claude').status).toEqual({ kind: 'unknown' });
 
     // A plain read (no refresh) under the same env no longer hits the cache from before.
-    const statusSource = runtime.authStatusSource();
-    await statusSource.getStatus('claude');
+    await runtime.auth.getStatus('claude');
     expect(authCheckStatus).toHaveBeenCalledTimes(2);
     await expect(runtime.auth.getStatus('claude', { env })).resolves.toEqual({
       kind: 'authenticated',
@@ -647,20 +657,15 @@ describe('AgentConfigRuntime', () => {
       return { kind: 'authenticated' as const };
     });
     const { runtime } = makeRuntime({ authCheckStatus });
-    const statusSource = runtime.authStatusSource();
-
-    const refresh = statusSource.getStatus('claude', { refresh: true });
+    const refresh = runtime.auth.getStatus('claude', { refresh: true });
     await vi.waitFor(() => {
       expect(authCheckStatus).toHaveBeenCalledTimes(1);
     });
-    statusSource.markUnauthenticated('claude', 'expired');
+    expect(runtime.invalidateAuthStatus('claude')).toEqual(ok(undefined));
     resolveProbe();
 
     await expect(refresh).resolves.toEqual({ kind: 'authenticated' });
-    await expect(statusSource.getStatus('claude')).resolves.toEqual({
-      kind: 'unauthenticated',
-      message: 'expired',
-    });
+    expect(runtime.install.getAuth('claude').status).toEqual({ kind: 'unknown' });
     await runtime.dispose();
   });
 });
@@ -668,7 +673,6 @@ describe('AgentConfigRuntime', () => {
 function makeRuntime(
   options: {
     authCheckStatus?: (ctx: AgentAuthContext) => Promise<AgentAuthStatus>;
-    logger?: Logger;
     ptySpawner?: FakePtySpawner;
     platform?: NodeJS.Platform;
     providerPath?: string;
@@ -728,8 +732,7 @@ function makeRuntime(
       },
     },
   } as unknown as CLIAgentPluginProvider);
-  const logger = options.logger ?? noopLogger;
-  const scope = createScope({ label: 'test-agent-config', logger });
+  const scope = createScope({ label: 'test-agent-config', logger: noopLogger });
   const agentHost = new AgentPluginHost({
     scope,
     registry,
@@ -768,7 +771,7 @@ function makeRuntime(
       scope,
       agentHost,
       ptySpawner: options.ptySpawner ?? makePtySpawner(),
-      logger,
+      logger: noopLogger,
       platform: options.platform,
     }),
   };

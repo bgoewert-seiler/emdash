@@ -1,5 +1,22 @@
 // Canonical OpenSSH resolution via `ssh -G`. Source of truth at connect time.
 import { spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
+import {
+  isFullyQualifiedWindowsPath,
+  planExecutableLaunch,
+  withWindowsSafeExeSearchEnv,
+} from '@emdash/core/primitives/exec/node';
+
+export function getWindowsEnvValue(
+  env: Record<string, string | undefined>,
+  key: string
+): string | undefined {
+  if (env[key] !== undefined) return env[key];
+  const lower = key.toLowerCase();
+  return Object.entries(env).find(
+    ([name, value]) => name.toLowerCase() === lower && value !== undefined
+  )?.[1];
+}
 
 export interface SshConfigRunnerResult {
   stdout: string;
@@ -157,18 +174,32 @@ export function createExecFileSshConfigRunner(
     extraArgs?: string[];
     timeoutMs?: number;
     maxBuffer?: number;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    fileExists?: (candidate: string) => boolean;
   } = {}
 ): SshConfigRunner {
   const sshPath = options.sshPath ?? 'ssh';
   const extraArgs = options.extraArgs ?? [];
   const timeoutMs = options.timeoutMs ?? DEFAULT_SSH_G_TIMEOUT_MS;
   const maxBuffer = options.maxBuffer ?? DEFAULT_SSH_G_MAX_BUFFER;
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const executable =
+    platform === 'win32' && isBareSshName(sshPath)
+      ? resolveWindowsSshExecutable(env, options.fileExists)
+      : sshPath;
+  const windowsRoot = getWindowsEnvValue(env, 'SystemRoot');
+  const windowsCwd =
+    windowsRoot && isFullyQualifiedWindowsPath(windowsRoot) ? windowsRoot : 'C:\\Windows';
 
   // spawn rather than execFile: OpenSSH for Windows waits forever in `ssh -G` when its stdin is
   // a pipe, even a closed one, and execFile cannot give the child a null stdin.
   return async (alias: string) =>
     await new Promise<SshConfigRunnerResult>((resolve, reject) => {
-      const child = spawn(sshPath, [...extraArgs, '-G', alias], {
+      const child = spawn(executable, [...extraArgs, '-G', alias], {
+        cwd: platform === 'win32' ? windowsCwd : undefined,
+        env: platform === 'win32' ? withWindowsSafeExeSearchEnv(env, 'win32') : env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -214,6 +245,42 @@ export function createExecFileSshConfigRunner(
     });
 }
 
+function isBareSshName(value: string): boolean {
+  return value.toLowerCase() === 'ssh' || value.toLowerCase() === 'ssh.exe';
+}
+
+export function resolveWindowsSshExecutable(
+  env: NodeJS.ProcessEnv,
+  fileExists: (candidate: string) => boolean = safeStatFileExists
+): string {
+  const planned = planExecutableLaunch({
+    platform: 'win32',
+    command: 'ssh',
+    args: [],
+    env,
+  });
+  if (planned.diagnostics.length === 0 && planned.invocation.kind === 'argv') {
+    return planned.invocation.executable;
+  }
+
+  const root = getWindowsEnvValue(env, 'SystemRoot');
+  const systemRoot = root && isFullyQualifiedWindowsPath(root) ? root : 'C:\\Windows';
+  const fallback = `${systemRoot}\\System32\\OpenSSH\\ssh.exe`;
+  return fileExists(fallback)
+    ? fallback
+    : planned.invocation.kind === 'argv'
+      ? planned.invocation.executable
+      : 'ssh';
+}
+
+function safeStatFileExists(candidate: string): boolean {
+  try {
+    return statSync(candidate, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
+}
+
 function assertValidAlias(alias: string): string {
   const trimmedAlias = alias.trim();
   if (!trimmedAlias || trimmedAlias.startsWith('-') || !SSH_ALIAS_PATTERN.test(trimmedAlias)) {
@@ -231,6 +298,7 @@ export async function resolveSshConfig(
     options.runner ??
     createExecFileSshConfigRunner({
       sshPath: options.sshPath,
+      env: options.env,
       timeoutMs: options.timeoutMs,
       maxBuffer: options.maxBuffer,
     });
@@ -238,22 +306,7 @@ export async function resolveSshConfig(
   return parseSshGOutput(stdout);
 }
 
-export async function resolveIdentityAgentFromSshConfig(
-  alias: string,
-  options: ResolveSshConfigOptions = {}
-): Promise<string | undefined> {
-  const resolved = await resolveSshConfig(alias, options);
-  return resolved.identityAgent;
-}
-
-export async function resolveIdentityAgentByAlias(
-  alias: string,
-  options: ResolveSshConfigOptions = {}
-): Promise<string | undefined> {
-  return await resolveIdentityAgentFromSshConfig(alias, options).catch(() => undefined);
-}
-
-function expandIdentityAgentPath(
+export function expandAgentSocketValue(
   value: string,
   env: Record<string, string | undefined>
 ): string | undefined {
@@ -268,14 +321,6 @@ function expandIdentityAgentPath(
   return value;
 }
 
-export async function resolveAgentSocketFromSshConfig(
-  alias: string,
-  options: ResolveSshConfigOptions = {}
-): Promise<ResolvedAgentSocket> {
-  const resolved = await resolveSshConfig(alias, options);
-  return resolveAgentSocketFromResolved(resolved, options.env ?? process.env);
-}
-
 export function resolveAgentSocketFromResolved(
   resolved: ResolvedSshConfig,
   env: Record<string, string | undefined>
@@ -283,6 +328,6 @@ export function resolveAgentSocketFromResolved(
   if (resolved.identityAgentDisabled) return { kind: 'disabled' };
   if (!resolved.identityAgent) return { kind: 'unset' };
 
-  const path = expandIdentityAgentPath(resolved.identityAgent, env);
+  const path = expandAgentSocketValue(resolved.identityAgent, env);
   return path ? { kind: 'socket', path } : { kind: 'unset' };
 }

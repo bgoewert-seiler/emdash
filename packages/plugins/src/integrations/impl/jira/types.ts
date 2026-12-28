@@ -1,6 +1,5 @@
 import type { Version2Client, Version2Models, Version3Client, Version3Models } from 'jira.js';
 import z from 'zod';
-import type { VerifiedAccountIdentity } from '../../capabilities/auth';
 import { credentialString, optionalCredentialString } from '../../helpers/credentials';
 
 const jiraSiteUrlSchema = credentialString('Jira site URL is required.')
@@ -62,13 +61,6 @@ export type JiraCredentials = z.infer<typeof jiraCredentialsSchema>;
 export type JiraClient = Version3Client | Version2Client;
 
 export type JiraIssue = Version3Models.Issue | Version2Models.Issue;
-
-export type JiraVerifiedConnection = {
-  account?: VerifiedAccountIdentity;
-  displayName?: string;
-  displayDetail?: string;
-  credentials: JiraCredentials;
-};
 
 /** Filters are ANDed with other clauses, so one carrying its own sort would break the query. */
 export function jqlHasOrderBy(jql: string): boolean {

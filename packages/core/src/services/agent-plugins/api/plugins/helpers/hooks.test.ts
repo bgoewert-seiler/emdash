@@ -13,6 +13,7 @@ import {
   EMDASH_MARKER,
   EMDASH_HOOK_VERSION_MARKER,
   filterUserHooks,
+  makeHookPostCommand,
   makeNotificationHookCommand,
   makeStdinHookCommand,
   makeWindowsPowerShellHookCommand,
@@ -68,6 +69,7 @@ describe('hook command helpers', () => {
     expect(command).toMatch(
       /^powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [A-Za-z0-9+/]+=*$/
     );
+    // The exact form prevents an outer shell from parsing >NUL and creating a stray NUL file.
     // Git Bash rewrites arguments that start with `/` into drive paths.
     expect(command.split(' ').filter((arg) => arg.startsWith('/'))).toEqual([]);
     expect(decodeWindowsHookScript(command)).toContain(
@@ -75,10 +77,16 @@ describe('hook command helpers', () => {
     );
   });
 
-  it('emits no redirects (an outer shell parsing >NUL creates a stray NUL file)', () => {
-    const command = makeWindowsPowerShellHookCommand('Write-Output "ok"');
+  it('keeps every quote PowerShell reads as a single quote inside its Windows hook strings', () => {
+    const text = "a'b \u2018c\u2019 \u201ad\u201b \u201ce\u201d";
+    const doubled = "a''b \u2018\u2018c\u2019\u2019 \u201a\u201ad\u201b\u201b \u201ce\u201d";
+    const script = decodeWindowsHookScript(
+      makeHookPostCommand(text, { json: { text } }, { platform: 'win32', stdoutJson: { text } })
+    );
 
-    expect(command).not.toContain('>');
+    expect(script).toContain(`$payload = '{"text":"${doubled}"}'; `);
+    expect(script).toContain(`'X-Emdash-Event-Type' = '${doubled}' }`);
+    expect(script).toContain(`[Console]::Out.WriteLine('{"text":"${doubled}"}')`);
   });
 
   it.skipIf(process.platform === 'win32')(

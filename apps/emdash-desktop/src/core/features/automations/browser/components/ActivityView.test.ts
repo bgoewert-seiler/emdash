@@ -1,6 +1,6 @@
 import { LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
+import type { AutomationRun } from '@emdash/core/runtimes/automations/api';
 import { describe, expect, it } from 'vitest';
-import type { AutomationRun } from '@core/features/automations/api/automation-run';
 import type { Automation } from '@core/primitives/automations/api';
 import { getActivityStatus, resolveActivityItemStatus, type ActivityItem } from './ActivityView';
 

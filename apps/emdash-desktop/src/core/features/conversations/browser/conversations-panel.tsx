@@ -19,11 +19,8 @@ import {
 } from '@core/features/workbench/api/browser/task-composition-context';
 import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
 import { usePaneContext } from '@core/primitives/workbench-shell/browser/tabs/pane-context';
-import type { ConversationTabResource } from './conversation-tab-resource';
-import {
-  activeConversationResource,
-  activeConversationId as getActiveConversationId,
-} from './pane-selectors';
+import type { ConversationTab } from './conversation-tab-provider';
+import { activeConversationResource } from './pane-selectors';
 import { createConversationTerminalAttachments } from './terminal-attachments';
 
 export const ConversationsPanel = observer(function ConversationsPanel() {
@@ -41,10 +38,10 @@ export const ConversationsPanel = observer(function ConversationsPanel() {
   // Build session ID list for PaneSizingContextProvider (all open conversation tabs).
   const allSessionIds = useMemo(() => {
     return pane.resolvedTabs
-      .filter(
-        (t): t is typeof t & { resource: ConversationTabResource } => t.kind === 'conversation'
+      .filter((t): t is typeof t & { resource: ConversationTab } => t.kind === 'conversation')
+      .map(
+        (t) => t.resource.store && conversations.sessions.get(t.resource.store.data.id)?.sessionId
       )
-      .map((t) => conversations.sessions.get(t.resource.store.data.id)?.sessionId)
       .filter((id): id is string => Boolean(id));
   }, [pane.resolvedTabs, conversations.sessions]);
 
@@ -60,7 +57,6 @@ export const ConversationsPanel = observer(function ConversationsPanel() {
   );
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const terminalContainerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<{ focus: () => void }>(null);
   const focusPendingRef = useRef(false);
 
@@ -151,24 +147,18 @@ export const ConversationsPanel = observer(function ConversationsPanel() {
           onFocus={() => {
             if (isActive) taskView.setFocusedRegion('main');
           }}
-          onBlur={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-              // focus left the panel — no region change needed
-            }
-          }}
         >
           <PaneSizingContextProvider sessionIds={allSessionIds} bottomPadding={contextBarHeight}>
             <div className="flex min-h-0 flex-1 flex-col">
               {disabledReason && activeSession?.status !== 'ready' ? (
                 <EmptyState label="Conversation unavailable" description={disabledReason} />
               ) : activeSessionId && attachments && terminalShown && activeSession?.pty ? (
-                <div ref={terminalContainerRef} className="relative flex h-full min-h-0 flex-1">
+                <div className="relative flex h-full min-h-0 flex-1">
                   <RetainTerminalFocus container={containerRef} focusPending={focusPendingRef} />
                   <div className="flex h-full min-h-0 flex-1">
                     <TerminalSearchOverlay
                       sessionId={activeSessionId}
                       isOpen={isSearchOpen}
-                      fullWidth
                       searchQuery={searchQuery}
                       searchStatus={searchStatus}
                       searchInputRef={searchInputRef}
@@ -207,10 +197,7 @@ export const ConversationsPanel = observer(function ConversationsPanel() {
         </div>
       </div>
       <div ref={contextBarWrapperRef} inert={disabledReason ? true : undefined}>
-        <ContextBar
-          conversationId={getActiveConversationId(pane)}
-          hideTrigger={hideContextBarTrigger}
-        />
+        <ContextBar conversationId={conversationId} hideTrigger={hideContextBarTrigger} />
       </div>
     </div>
   );

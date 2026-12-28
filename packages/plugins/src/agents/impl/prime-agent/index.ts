@@ -1,4 +1,3 @@
-import type { CommandContext } from '@emdash/core/services/agent-plugins/api/plugins';
 import {
   definePlugin,
   registerPluginBehavior,
@@ -82,7 +81,7 @@ export const provider = registerPluginBehavior(plugin, {
     args: ['--mode', 'acp'],
   })),
   prompt: {
-    buildCommand: (ctx: CommandContext) =>
+    buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         initialPromptFlag: '',
         resumeFlag: '--resume',
@@ -151,7 +150,7 @@ export const provider = registerPluginBehavior(plugin, {
         entry.timeout = entry.callTimeoutMs;
         delete entry.callTimeoutMs;
       }
-      return { name, ...entry, transport: type, type };
+      return { ...entry, transport: type, type, name };
     },
   }),
   plugins: createFileDropPlugin({

@@ -1,8 +1,7 @@
 import { compareFileNames } from '@emdash/shared/util';
-import type { TreeNode } from '../../patterns/tree-view';
 
 export type FileTreeNodeType = 'file' | 'directory' | 'symlink';
-export type FileTreeSymlinkTargetKind = 'file' | 'directory' | 'other' | 'missing' | 'outside-root';
+export type FileTreeSymlinkTargetKind = 'file' | 'directory' | 'other' | 'missing';
 
 export interface FileTreeNode {
   id: string;
@@ -10,40 +9,16 @@ export interface FileTreeNode {
   name: string;
   parentId: string | null;
   parentPath: string | null;
-  depth: number;
   type: FileTreeNodeType;
-  symlink?: boolean;
   symlinkTargetKind?: FileTreeSymlinkTargetKind;
   isHidden?: boolean;
-  extension?: string;
 }
 
 export type ChildrenById = ReadonlyMap<string | null, readonly FileTreeNode[]>;
 
-export interface FileTreeFlatRow {
-  node: FileTreeNode;
-  directory: string;
-}
-
 export interface FileTreeDropTarget {
   targetDir: FileTreeNode | null;
   targetDirPath: string;
-}
-
-export function buildFileTreeNodes(
-  rootNodes: readonly FileTreeNode[],
-  childrenById: ChildrenById
-): TreeNode<FileTreeNode>[] {
-  return sortFileNodes(rootNodes).map((node) => toTreeNode(node, childrenById));
-}
-
-export function buildFlatFileRows(
-  rootNodes: readonly FileTreeNode[],
-  childrenById: ChildrenById
-): FileTreeFlatRow[] {
-  const rows: FileTreeFlatRow[] = [];
-  appendFlatRows(rows, sortFileNodes(rootNodes), childrenById);
-  return rows;
 }
 
 export function sortFileNodes(nodes: readonly FileTreeNode[]): FileTreeNode[] {
@@ -65,8 +40,16 @@ export function isOpenableFileTreeNode(node: FileTreeNode): boolean {
   return node.type === 'file' || (node.type === 'symlink' && node.symlinkTargetKind === 'file');
 }
 
+// Match native root syntax: a leading slash is POSIX unless it starts a UNC share.
+function isPosixAbsolute(path: string): boolean {
+  return path.startsWith('/') && !/^[/\\]{2}[^/\\]+[/\\][^/\\]+/u.test(path);
+}
+
 export function normalizeFileTreePath(path: string): string {
-  const slashPath = path.replaceAll('\\', '/');
+  return normalizeSlashPath(isPosixAbsolute(path) ? path : path.replaceAll('\\', '/'));
+}
+
+function normalizeSlashPath(slashPath: string): string {
   const unc = slashPath.startsWith('//');
   const normalized = `${unc ? '//' : ''}${slashPath.slice(unc ? 2 : 0).replace(/\/+/g, '/')}`;
   if (normalized === '.') return '';
@@ -76,7 +59,7 @@ export function normalizeFileTreePath(path: string): string {
 
 export function joinFileTreePath(parentPath: string, name: string): string {
   const parent = normalizeFileTreePath(parentPath);
-  const child = normalizeFileTreePath(name);
+  const child = isPosixAbsolute(parent) ? normalizeSlashPath(name) : normalizeFileTreePath(name);
   if (!parent || parent === '/') return parent === '/' ? `/${child}` : child;
   return `${parent}/${child}`;
 }
@@ -178,31 +161,4 @@ export function dedupeDescendantPaths(paths: readonly string[]): string[] {
     deduped.push(path);
   }
   return deduped;
-}
-
-function toTreeNode(node: FileTreeNode, childrenById: ChildrenById): TreeNode<FileTreeNode> {
-  if (!isExpandableFileTreeNode(node)) return { id: node.id, data: node };
-  const children = sortFileNodes(childrenById.get(node.id) ?? []).map((child) =>
-    toTreeNode(child, childrenById)
-  );
-  return { id: node.id, data: node, children };
-}
-
-function appendFlatRows(
-  rows: FileTreeFlatRow[],
-  nodes: readonly FileTreeNode[],
-  childrenById: ChildrenById
-) {
-  for (const node of nodes) {
-    if (isOpenableFileTreeNode(node)) {
-      rows.push({ node, directory: directoryLabel(node) });
-      continue;
-    }
-    appendFlatRows(rows, sortFileNodes(childrenById.get(node.id) ?? []), childrenById);
-  }
-}
-
-function directoryLabel(node: FileTreeNode): string {
-  const parentPath = node.parentPath ? normalizeFileTreePath(node.parentPath) : '';
-  return parentPath;
 }

@@ -111,6 +111,33 @@ describe('createResourceCache', () => {
     await cache.dispose();
   });
 
+  it('refuses new and unfinished leases once disposal starts and cleans up each entry once', async () => {
+    const cleanup = vi.fn();
+    const started = deferred<void>();
+    const slow = deferred<string>();
+    const cache = createResourceCache({
+      key: (key: string) => key,
+      create: (key: string, scope: Scope) => {
+        scope.add(cleanup);
+        if (key !== 'slow') return key;
+        started.resolve();
+        return slow.promise;
+      },
+    });
+    await cache.acquire('held').ready();
+    const unfinished = cache.acquire('slow').ready();
+    await started.promise;
+
+    const disposal = cache.dispose();
+    await expect(cache.acquire('late').ready()).rejects.toThrow('ResourceCache is disposed');
+    slow.resolve('slow');
+    await expect(unfinished).rejects.toThrow();
+    await Promise.all([disposal, cache.dispose()]);
+
+    expect(cache.peek('held')).toBeUndefined();
+    expect(cleanup).toHaveBeenCalledTimes(2);
+  });
+
   it('maps expected acquire errors to err results', async () => {
     const expected = { type: 'test-error', message: 'boom' } as const;
     const cache = createResourceCache({
@@ -125,6 +152,56 @@ describe('createResourceCache', () => {
     expect(result.success).toBe(false);
     if (result.success) return;
     expect(result.error).toBe(expected);
+  });
+
+  it('awaits chained entry disposals before attaching a queued acquire', async () => {
+    const firstDisposeGate = deferred<void>();
+    let generation = 0;
+    let firstScope: Scope | undefined;
+
+    const cache = createResourceCache({
+      key: (key: string) => key,
+      create: (_key: string, scope: Scope) => {
+        generation += 1;
+        const currentGen = generation;
+        if (currentGen === 1) {
+          firstScope = scope;
+          scope.add(() => firstDisposeGate.promise);
+        }
+        return { generation: currentGen, scope };
+      },
+    });
+
+    const lease1 = cache.acquire('k');
+    await expect(lease1.ready()).resolves.toMatchObject({ generation: 1 });
+
+    // Start async disposal of entry 1 and queue lease3 behind it.
+    const release1 = lease1.release();
+    const lease3 = cache.acquire('k');
+
+    // As soon as entry 1's scope finishes disposing (and its finally handler deletes
+    // entry 1 from the map), create entry 2 and immediately invalidate it before
+    // lease3 resumes from awaiting entry 1's disposal.
+    let lease2: ReturnType<typeof cache.acquire> | undefined;
+    let invalidate2: Promise<void> | undefined;
+    const chainedRace = firstScope!.dispose().then(() => {
+      lease2 = cache.acquire('k');
+      lease2.ready().catch(() => {});
+      invalidate2 = cache.invalidate('k');
+    });
+
+    firstDisposeGate.resolve();
+    await release1;
+    await chainedRace;
+    await invalidate2;
+
+    await expect(lease2!.ready()).rejects.toThrow();
+    const value3 = await lease3.ready();
+    expect(value3.generation).toBe(2);
+    expect(value3.scope.disposed).toBe(false);
+    await lease2?.release();
+    await lease3.release();
+    await cache.dispose();
   });
 });
 

@@ -72,6 +72,22 @@ describe('decide Prompt', () => {
   });
 });
 
+describe('decide after ProcessClosed', () => {
+  it.each([
+    { type: 'AgentsChanged', runningCount: 1 },
+    { type: 'AgentActivity', active: true },
+  ] as const)('rejects Prompt and ignores Cancel after a late $type', (event) => {
+    const closed = evolve(makeReady(), { type: 'ProcessClosed', exitCode: 1 }).state;
+    const { state } = evolve(closed, event);
+
+    expect(decide(state, { type: 'Prompt', prompt })).toMatchObject({
+      success: false,
+      error: { type: 'invalid_state' },
+    });
+    expect(decide(state, { type: 'Cancel' })).toEqual({ success: true, data: [] });
+  });
+});
+
 describe('decide QueuePrompt', () => {
   it('queues while a turn is already in flight', () => {
     const result = decide(makeWorking(), { type: 'QueuePrompt', prompt });
@@ -386,6 +402,18 @@ describe('permissions and config validation', () => {
     expect(state.queuedPrompts[1]).toMatchObject({ text: 'edited', updatedAt: 200 });
   });
 
+  it('rejects duplicate ids when reordering queued prompts', () => {
+    const queuedA = { id: 'a', text: 'a', createdAt: 100, updatedAt: 100 };
+    const queuedB = { id: 'b', text: 'b', createdAt: 100, updatedAt: 100 };
+    let state = evolve(makeWorking(), { type: 'PromptQueued', prompt: queuedA }).state;
+    state = evolve(state, { type: 'PromptQueued', prompt: queuedB }).state;
+
+    const result = decide(state, { type: 'ReorderQueue', ids: ['a', 'a'] });
+
+    expect(isErr(result)).toBe(true);
+    expect(state.queuedPrompts.map((entry) => entry.id)).toEqual(['a', 'b']);
+  });
+
   it('drains the selected prompt when reordering a legacy idle queue', () => {
     const queuedA = { id: 'a', text: 'a', createdAt: 100, updatedAt: 100 };
     const queuedB = { id: 'b', text: 'b', createdAt: 100, updatedAt: 100 };
@@ -403,13 +431,40 @@ describe('SessionMachine wrapper', () => {
   it('derives affordances from control state', () => {
     const machine = new SessionMachine(CONV_ID);
     machine.apply({ type: 'SessionReady' });
-    expect(machine.canSubmit).toBe(true);
-    expect(machine.canCancel).toBe(false);
+    expect(machine.sessionState().canSubmit).toBe(true);
+    expect(machine.sessionState().canCancel).toBe(false);
 
     const result = machine.dispatch({ type: 'Prompt', prompt });
     expect(isOk(result)).toBe(true);
-    expect(machine.canSubmit).toBe(false);
-    expect(machine.canCancel).toBe(true);
+    expect(machine.sessionState().canSubmit).toBe(false);
+    expect(machine.sessionState().canCancel).toBe(true);
     expect(machine.sessionState().activeTurnId).toBe('conv-test:turn:0');
+  });
+
+  it('clears agentTurnActive and backgroundAgentCount when ProcessClosed arrives', () => {
+    const machine = new SessionMachine(CONV_ID);
+    machine.apply({ type: 'SessionReady' });
+    machine.apply({ type: 'AgentActivity', active: true });
+    machine.apply({ type: 'AgentsChanged', runningCount: 2 });
+    expect(machine.sessionState().isGenerating).toBe(true);
+    expect(machine.sessionState().canCancel).toBe(true);
+
+    machine.apply({ type: 'ProcessClosed', exitCode: 1 });
+
+    const state = machine.sessionState();
+    expect(state.lifecycle).toBe('closed');
+    expect(state.agentTurnActive).toBe(false);
+    expect(state.backgroundAgentCount).toBe(0);
+    expect(state.isGenerating).toBe(false);
+    expect(state.canCancel).toBe(false);
+
+    const promptResult = machine.dispatch({ type: 'Prompt', prompt });
+    expect(isErr(promptResult)).toBe(true);
+
+    const cancelResult = machine.dispatch({ type: 'Cancel' });
+    expect(isOk(cancelResult)).toBe(true);
+    if (isOk(cancelResult)) {
+      expect(cancelResult.data).toEqual([]);
+    }
   });
 });

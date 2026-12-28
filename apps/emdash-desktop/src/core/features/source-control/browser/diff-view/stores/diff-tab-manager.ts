@@ -15,7 +15,7 @@ interface DiffSession {
 /**
  * Persistent, workspace-scoped manager for diff tab resources.
  *
- * Replaces DiffTabLifecycleStore. Manages two concerns:
+ * Manages two concerns:
  *
  * 1. **acquire/release** — tracks the live set of DiffTabResources. Resources call
  *    acquire() in their constructor and release() in dispose(). Because restored diff
@@ -74,14 +74,30 @@ export class DiffTabManager {
 
   private _validKeys(session: DiffSession): Set<string> {
     const valid = new Set<string>();
-    for (const c of session.gitCheckout.unstagedFileChanges) valid.add(`disk:${c.path}`);
-    for (const c of session.gitCheckout.stagedFileChanges) valid.add(`staged:${c.path}`);
+    const { gitCheckout } = session;
+    for (const c of gitCheckout.unstagedFileChanges) valid.add(`disk:${c.path}`);
+    for (const c of gitCheckout.stagedFileChanges) valid.add(`staged:${c.path}`);
+    // While git status is unknown the lists say nothing about which files are still changed.
+    const statusKnown = gitCheckout.hasData && !gitCheckout.statusIssue;
     for (const r of this._resources) {
+      if (!statusKnown && (r.diffGroup === 'disk' || r.diffGroup === 'staged')) {
+        valid.add(`${r.diffGroup}:${r.path}`);
+      }
       if (r.diffGroup !== 'pr' || r.prNumber == null) continue;
       const matchedPr = session.pr.pullRequests.find((p) => getPrNumber(p) === r.prNumber);
-      if (matchedPr) {
-        for (const f of session.pr.getFiles(matchedPr).data?.files ?? []) valid.add(`pr:${f.path}`);
+      if (!matchedPr) {
+        // Before the association is first derived, a missing PR is not a removed one.
+        if (!session.pr.associationKnown) valid.add(`pr:${r.path}`);
+        continue;
       }
+      const files = session.pr.getFiles(matchedPr).data?.files;
+      if (!files) {
+        // File lists are cached per commit ids: after a push or a base move the new list has no
+        // data until it loads (none if its load failed), which says nothing about this file.
+        valid.add(`pr:${r.path}`);
+        continue;
+      }
+      for (const f of files) valid.add(`pr:${f.path}`);
     }
     return valid;
   }

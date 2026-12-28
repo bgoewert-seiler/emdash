@@ -1,41 +1,21 @@
-import { parse as parseTOML } from 'smol-toml';
+import { parse as parseTOML, stringify as stringifyTOML } from 'smol-toml';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { PluginFs } from '#primitives/plugin-fs/api';
 import {
   ampMcpAdapter,
   bobMcpAdapter,
   codexMcpAdapter,
+  copilotMcpAdapter,
   createMcpAdapter,
   crushMcpAdapter,
+  cursorMcpAdapter,
   droidMcpAdapter,
   grokMcpAdapter,
   mimocodeMcpAdapter,
   opencodeMcpAdapter,
   passthroughMcpAdapter,
+  qwenMcpAdapter,
 } from './mcp';
-
-// ── In-memory PluginFs ───────────────────────────────────────────────────────
-
-function createMemoryFs(initial: Record<string, string> = {}): PluginFs {
-  const store = new Map<string, string>(Object.entries(initial));
-  return {
-    async read(path) {
-      return store.get(path) ?? null;
-    },
-    async write(path, content) {
-      store.set(path, content);
-    },
-    async delete(path) {
-      store.delete(path);
-    },
-    async exists(path) {
-      return store.has(path);
-    },
-    async list() {
-      return [];
-    },
-  };
-}
+import { memoryFs } from './test-support';
 
 function jsonFile(data: unknown): string {
   return JSON.stringify(data, null, 2) + '\n';
@@ -43,16 +23,54 @@ function jsonFile(data: unknown): string {
 
 // ── createMcpAdapter (single path) ──────────────────────────────────────────
 
+describe('createMcpAdapter name precedence', () => {
+  it('uses the outer config key when a custom fromNative spreads raw after name', async () => {
+    const adapter = createMcpAdapter({
+      configPath: '.test/mcp.json',
+      format: 'json',
+      serversKey: 'mcpServers',
+      toNative: (server) => {
+        const { name: _name, ...rest } = server;
+        return rest;
+      },
+      fromNative: (name, raw) => ({ name, ...raw }),
+    });
+    const fs = memoryFs({
+      '.test/mcp.json': jsonFile({
+        mcpServers: { local: { name: 'docs', command: 'node' }, docs: { url: 'old' } },
+      }),
+    });
+
+    await expect(adapter.readServers(fs)).resolves.toEqual([
+      { name: 'local', command: 'node' },
+      { name: 'docs', url: 'old' },
+    ]);
+  });
+});
+
+describe('qwenMcpAdapter defaults', () => {
+  it('reads the Qwen settings path by default', async () => {
+    const fs = memoryFs({
+      '.qwen/settings.json': jsonFile({ mcpServers: { docs: { command: 'node' } } }),
+      '.gemini/settings.json': jsonFile({ mcpServers: { wrong: { command: 'gemini' } } }),
+    });
+
+    await expect(qwenMcpAdapter().readServers(fs)).resolves.toEqual([
+      { name: 'docs', command: 'node' },
+    ]);
+  });
+});
+
 describe('createMcpAdapter (single path)', () => {
   const adapter = passthroughMcpAdapter('.test/mcp.json');
 
   it('readServers returns [] when file does not exist', async () => {
-    const fs = createMemoryFs();
+    const fs = memoryFs();
     expect(await adapter.readServers(fs)).toEqual([]);
   });
 
   it('readServers parses existing servers', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.test/mcp.json': jsonFile({ mcpServers: { s1: { command: 'npx' } } }),
     });
     const result = await adapter.readServers(fs);
@@ -61,8 +79,66 @@ describe('createMcpAdapter (single path)', () => {
     expect(result[0].command).toBe('npx');
   });
 
+  it.each([
+    ['an array at the root', '[{"theme":"dark"}]'],
+    ['an array of servers', '{"mcpServers":[{"command":"keep"}]}'],
+    ['a string instead of a server map', '{"mcpServers":"keep"}'],
+  ])('refuses to overwrite a config with %s', async (_, content) => {
+    const fs = memoryFs({ '.test/mcp.json': content });
+
+    expect(await adapter.readServers(fs)).toEqual([]);
+    await expect(adapter.writeServers(fs, [{ name: 'docs', command: 'node' }])).rejects.toThrow(
+      /expected an object/i
+    );
+    expect(await fs.read('.test/mcp.json')).toBe(content);
+  });
+
+  it('lists valid siblings but refuses to replace a map containing a malformed entry', async () => {
+    const cursor = cursorMcpAdapter('.test/mcp.json');
+    const content = jsonFile({ mcpServers: { broken: null, keep: { command: 'node' } } });
+    const fs = memoryFs({ '.test/mcp.json': content });
+
+    const servers = await cursor.readServers(fs);
+    expect(servers).toEqual([{ name: 'keep', command: 'node' }]);
+    await expect(
+      cursor.writeServers(fs, [...servers, { name: 'new', command: 'npx' }])
+    ).rejects.toThrow(/expected an object/i);
+    expect(await fs.read('.test/mcp.json')).toBe(content);
+  });
+
+  it.each(['["keep"]', '1979-05-27'])(
+    'refuses to overwrite a non-table TOML server entry (%s)',
+    async (value) => {
+      const codex = codexMcpAdapter('.test/config.toml');
+      const content = `[mcp_servers]\nbroken = ${value}\n`;
+      const fs = memoryFs({ '.test/config.toml': content });
+
+      await expect(codex.writeServers(fs, [{ name: 'new', command: 'node' }])).rejects.toThrow(
+        /expected an object/i
+      );
+      expect(await fs.read('.test/config.toml')).toBe(content);
+    }
+  );
+
+  it('preserves an array in the middle of a server key path', async () => {
+    const nested = createMcpAdapter({
+      configPath: '.test/mcp.json',
+      format: 'json',
+      serversKey: 'settings.mcpServers',
+      toNative: ({ name: _name, ...rest }) => rest,
+      fromNative: (name, raw) => ({ name, ...raw }),
+    });
+    const content = '{"settings":["keep"]}';
+    const fs = memoryFs({ '.test/mcp.json': content });
+
+    await expect(nested.writeServers(fs, [{ name: 'docs', command: 'node' }])).rejects.toThrow(
+      /expected an object/i
+    );
+    expect(await fs.read('.test/mcp.json')).toBe(content);
+  });
+
   it('writeServers preserves unrelated top-level keys', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.test/mcp.json': jsonFile({ mcpServers: {}, otherKey: 'preserved' }),
     });
     await adapter.writeServers(fs, [{ name: 'new', command: 'x' }]);
@@ -84,7 +160,7 @@ describe('createMcpAdapter (single path)', () => {
         return { name, ...raw };
       },
     });
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.test/mcp.json': jsonFile({
         mcpServers: { existing: { command: 'old', providerOnly: 'preserved' } },
       }),
@@ -98,7 +174,7 @@ describe('createMcpAdapter (single path)', () => {
   });
 
   it('removeServer removes only the named server', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.test/mcp.json': jsonFile({
         mcpServers: { keep: { command: 'x' }, gone: { command: 'y' } },
       }),
@@ -109,13 +185,64 @@ describe('createMcpAdapter (single path)', () => {
   });
 });
 
+describe('built-in adapters preserve outer server keys', () => {
+  const cases = [
+    ['passthrough', passthroughMcpAdapter('passthrough.json'), 'json', 'mcpServers'],
+    ['cursor', cursorMcpAdapter('cursor.json'), 'json', 'mcpServers'],
+    ['bob', bobMcpAdapter('bob.json'), 'json', 'mcpServers'],
+    ['codex', codexMcpAdapter('codex.toml'), 'toml', 'mcp_servers'],
+    ['grok', grokMcpAdapter('grok.toml'), 'toml', 'mcp_servers'],
+    ['opencode', opencodeMcpAdapter('opencode.json', []), 'json', 'mcp'],
+    ['copilot', copilotMcpAdapter('copilot.json', []), 'json', 'mcpServers'],
+    ['amp', ampMcpAdapter('amp.json', []), 'json', 'amp.mcpServers'],
+    ['crush', crushMcpAdapter('crush.json'), 'json', 'mcp'],
+  ] as const;
+
+  it.each(cases)(
+    '%s keeps colliding native name values separate',
+    async (_id, adapter, format, key) => {
+      const native = {
+        local: { command: 'node', name: 'docs' },
+        docs: { url: 'https://old.example/mcp', name: '' },
+        empty: { command: 'node-empty', name: 123 },
+        numeric: { command: 'node-numeric', name: 'docs' },
+      } as Record<string, Record<string, unknown>>;
+      if (_id === 'opencode') {
+        native.local = { type: 'local', command: ['node'], name: 'docs' };
+        native.docs = { type: 'remote', url: 'https://old.example/mcp', name: '' };
+      } else if (_id === 'codex' || _id === 'grok') {
+        native.docs = { url: 'https://old.example/mcp', name: '' };
+      }
+      const parsed = { [key]: native };
+      const content = format === 'json' ? jsonFile(parsed) : stringifyTOML(parsed);
+      const fs = memoryFs({ [`${_id}.${format === 'json' ? 'json' : 'toml'}`]: content });
+
+      const servers = await adapter.readServers(fs);
+      expect(servers.map((server) => server.name)).toEqual(['local', 'docs', 'empty', 'numeric']);
+      const edited = servers.map((server) =>
+        server.name === 'docs' ? { ...server, url: 'https://new.example/mcp' } : server
+      );
+      await adapter.writeServers(fs, edited);
+      const reread = await adapter.readServers(fs);
+      expect(reread.map((server) => server.name)).toEqual(['local', 'docs', 'empty', 'numeric']);
+      expect(reread.find((server) => server.name === 'docs')?.url).toBe('https://new.example/mcp');
+      if (_id === 'bob') {
+        const output = JSON.parse((await fs.read('bob.json'))!) as Record<string, unknown>;
+        expect((output.mcpServers as Record<string, Record<string, unknown>>).local.name).toBe(
+          'docs'
+        );
+      }
+    }
+  );
+});
+
 // ── legacyReadPaths: merge semantics ────────────────────────────────────────
 
 describe('createMcpAdapter with legacyReadPaths', () => {
   const adapter = passthroughMcpAdapter('.canonical/mcp.json', ['.legacy/mcp.json']);
 
   it('readServers returns servers from both paths', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.canonical/mcp.json': jsonFile({ mcpServers: { canonical: { command: 'c' } } }),
       '.legacy/mcp.json': jsonFile({ mcpServers: { legacy: { command: 'l' } } }),
     });
@@ -125,7 +252,7 @@ describe('createMcpAdapter with legacyReadPaths', () => {
   });
 
   it('canonical path wins when name conflicts with legacy', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.canonical/mcp.json': jsonFile({ mcpServers: { shared: { command: 'canonical-cmd' } } }),
       '.legacy/mcp.json': jsonFile({ mcpServers: { shared: { command: 'legacy-cmd' } } }),
     });
@@ -135,7 +262,7 @@ describe('createMcpAdapter with legacyReadPaths', () => {
   });
 
   it('writeServers writes only the canonical path', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.legacy/mcp.json': jsonFile({ mcpServers: { old: { command: 'l' } } }),
     });
     await adapter.writeServers(fs, [{ name: 'new', command: 'c' }]);
@@ -146,7 +273,7 @@ describe('createMcpAdapter with legacyReadPaths', () => {
   });
 
   it('removeServer removes from canonical and all legacy paths', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.canonical/mcp.json': jsonFile({
         mcpServers: { gone: { command: 'c' }, keep: { command: 'k' } },
       }),
@@ -160,8 +287,35 @@ describe('createMcpAdapter with legacyReadPaths', () => {
     expect((legacyParsed.mcpServers as Record<string, unknown>).gone).toBeUndefined();
   });
 
+  it.each(['.canonical/mcp.json', '.legacy/mcp.json'])(
+    'reports a failed write when removing a server from %s',
+    async (path) => {
+      const content = jsonFile({ mcpServers: { docs: { command: 'docs' } } });
+      const fs = memoryFs({ [path]: content });
+      const failure = new Error('read-only filesystem');
+      fs.write = async () => {
+        throw failure;
+      };
+
+      await expect(adapter.removeServer(fs, 'docs')).rejects.toBe(failure);
+      expect(await fs.read(path)).toBe(content);
+    }
+  );
+
+  it('still skips malformed legacy data when removing a server', async () => {
+    const fs = memoryFs({
+      '.canonical/mcp.json': jsonFile({ mcpServers: { docs: { command: 'docs' } } }),
+      '.legacy/mcp.json': '{',
+    });
+
+    await adapter.removeServer(fs, 'docs');
+
+    expect(await adapter.readServers(fs)).toEqual([]);
+    expect(await fs.read('.legacy/mcp.json')).toBe('{');
+  });
+
   it('removeServer is a no-op if server does not exist in either path', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.canonical/mcp.json': jsonFile({ mcpServers: { keep: { command: 'k' } } }),
     });
     await expect(adapter.removeServer(fs, 'missing')).resolves.not.toThrow();
@@ -170,7 +324,7 @@ describe('createMcpAdapter with legacyReadPaths', () => {
   });
 
   it('handles missing canonical file gracefully on read', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.legacy/mcp.json': jsonFile({ mcpServers: { s: { command: 'x' } } }),
     });
     const result = await adapter.readServers(fs);
@@ -179,7 +333,7 @@ describe('createMcpAdapter with legacyReadPaths', () => {
   });
 
   it('handles malformed legacy file gracefully (ignores it)', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.canonical/mcp.json': jsonFile({ mcpServers: { good: { command: 'c' } } }),
       '.legacy/mcp.json': 'not valid json { }{{',
     });
@@ -207,7 +361,7 @@ describe('createMcpAdapter with multiple legacyReadPaths', () => {
   });
 
   it('reads servers from all three paths', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.canon/mcp.json': jsonFile({ mcpServers: { a: { command: 'a' } } }),
       '.legacy1/mcp.json': jsonFile({ mcpServers: { b: { command: 'b' } } }),
       '.legacy2/mcp.json': jsonFile({ mcpServers: { c: { command: 'c' } } }),
@@ -217,7 +371,7 @@ describe('createMcpAdapter with multiple legacyReadPaths', () => {
   });
 
   it('removes from all paths', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.canon/mcp.json': jsonFile({ mcpServers: { gone: { command: 'a' } } }),
       '.legacy1/mcp.json': jsonFile({ mcpServers: { gone: { command: 'b' } } }),
       '.legacy2/mcp.json': jsonFile({ mcpServers: { gone: { command: 'c' } } }),
@@ -232,13 +386,29 @@ describe('createMcpAdapter with multiple legacyReadPaths', () => {
   });
 });
 
+// ── Passthrough adapter ─────────────────────────────────────────────────────
+
+describe('passthroughMcpAdapter', () => {
+  it('leaves out an oauth: false opt-out, which Claude rejects', async () => {
+    const adapter = passthroughMcpAdapter('.claude.json');
+    const fs = memoryFs();
+
+    await adapter.writeServers(fs, [
+      { name: 'docs', type: 'http', url: 'https://example.com/mcp', oauth: false },
+    ]);
+
+    const parsed = JSON.parse((await fs.read('.claude.json'))!) as Record<string, unknown>;
+    expect(parsed.mcpServers).toEqual({ docs: { type: 'http', url: 'https://example.com/mcp' } });
+  });
+});
+
 // ── Droid adapter ───────────────────────────────────────────────────────────
 
 describe('droidMcpAdapter', () => {
   const adapter = droidMcpAdapter();
 
   it('writes Factory MCP config to the documented path', async () => {
-    const fs = createMemoryFs();
+    const fs = memoryFs();
 
     await adapter.writeServers(fs, [{ name: 'filesystem', command: 'npx' }]);
 
@@ -250,7 +420,7 @@ describe('droidMcpAdapter', () => {
   });
 
   it('reads legacy Droid and Factory config paths', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.droid/settings.json': jsonFile({ mcpServers: { droidLegacy: { command: 'd' } } }),
       '.factory/config.json': jsonFile({ mcpServers: { factoryLegacy: { command: 'f' } } }),
     });
@@ -267,7 +437,7 @@ describe('bobMcpAdapter', () => {
   const adapter = bobMcpAdapter();
 
   it('writes servers the way `bob mcp add` does', async () => {
-    const fs = createMemoryFs();
+    const fs = memoryFs();
 
     await adapter.writeServers(fs, [
       {
@@ -313,7 +483,7 @@ describe('bobMcpAdapter', () => {
   });
 
   it('reads entries written by the Bob CLI', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.bob/settings/mcp.json': jsonFile({
         mcpServers: {
           remote: { url: 'https://example.com/mcp', alwaysAllow: ['search'] },
@@ -339,7 +509,7 @@ describe('bobMcpAdapter', () => {
   });
 
   it('keeps Bob-only tool settings and unrelated config when rewriting a server', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.bob/settings/mcp.json': jsonFile({
         somethingElse: true,
         mcpServers: {
@@ -378,7 +548,7 @@ describe('ampMcpAdapter', () => {
   const adapter = ampMcpAdapter();
 
   it('writes MCP servers to the literal amp.mcpServers key and preserves user settings', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/amp/settings.json': jsonFile({
         'amp.commands.allowlist': ['pnpm'],
         'amp.tools.disable': ['web_search'],
@@ -402,7 +572,7 @@ describe('ampMcpAdapter', () => {
   });
 
   it('reads MCP servers from the literal amp.mcpServers key', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/amp/settings.json': jsonFile({
         'amp.mcpServers': { docs: { url: 'https://example.com/mcp', type: 'http' } },
       }),
@@ -414,7 +584,7 @@ describe('ampMcpAdapter', () => {
   });
 
   it('reads MCP servers from the legacy mcpServers key', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.amp/config.json': jsonFile({
         mcpServers: { legacy: { command: 'legacy-server' } },
       }),
@@ -426,7 +596,7 @@ describe('ampMcpAdapter', () => {
   });
 
   it('removes MCP servers from canonical and legacy keys', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/amp/settings.json': jsonFile({
         'amp.mcpServers': { gone: { command: 'canonical-server' } },
       }),
@@ -452,8 +622,39 @@ describe('ampMcpAdapter', () => {
 describe('codexMcpAdapter', () => {
   const adapter = codexMcpAdapter('.codex/config.toml');
 
+  it('backs up a commented TOML config once before rewrite', async () => {
+    const fs = memoryFs({
+      '.codex/config.toml': '# Keep this note\nmodel = "gpt-5"\n',
+    });
+    await adapter.writeServers(fs, [{ name: 'new', command: 'node' }]);
+    const backup = await fs.read('.codex/config.toml.bak');
+    expect(backup).toContain('# Keep this note');
+    await adapter.writeServers(fs, [{ name: 'new', command: 'node' }]);
+    expect(await fs.read('.codex/config.toml.bak')).toBe(backup);
+  });
+
+  it('does not consume a backup slot for a comment-free config', async () => {
+    const fs = memoryFs({ '.codex/config.toml': 'model = "gpt-5"\n' });
+    await adapter.writeServers(fs, [{ name: 'new', command: 'node' }]);
+    expect(await fs.read('.codex/config.toml.bak')).toBeNull();
+
+    await fs.write('.codex/config.toml', '# added later\nmodel = "gpt-5"\n');
+    await adapter.writeServers(fs, [{ name: 'newer', command: 'node' }]);
+    expect(await fs.read('.codex/config.toml.bak')).toContain('# added later');
+  });
+
+  it('uses a numbered backup when an unrelated .bak already exists', async () => {
+    const fs = memoryFs({
+      '.codex/config.toml': '# preserve this\nmodel = "gpt-5"\n',
+      '.codex/config.toml.bak': 'unrelated backup\n',
+    });
+    await adapter.writeServers(fs, [{ name: 'new', command: 'node' }]);
+    expect(await fs.read('.codex/config.toml.bak')).toBe('unrelated backup\n');
+    expect(await fs.read('.codex/config.toml.bak.1')).toContain('# preserve this');
+  });
+
   it('maps HTTP headers to Codex http_headers on write', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.codex/config.toml': 'model = "gpt-5"\n',
     });
 
@@ -479,8 +680,26 @@ describe('codexMcpAdapter', () => {
     expect(servers.docs.http_headers).toEqual({ Authorization: 'Bearer token' });
   });
 
+  it('leaves out an oauth: false opt-out, which Codex cannot parse', async () => {
+    const fs = memoryFs();
+
+    await adapter.writeServers(fs, [
+      {
+        name: 'docs',
+        transport: 'http',
+        type: 'http',
+        url: 'https://example.com/mcp',
+        oauth: false,
+      },
+    ]);
+
+    const parsed = parseTOML((await fs.read('.codex/config.toml'))!) as Record<string, unknown>;
+    const servers = parsed.mcp_servers as Record<string, Record<string, unknown>>;
+    expect(servers.docs).toEqual({ url: 'https://example.com/mcp' });
+  });
+
   it('reads Codex HTTP headers into the canonical headers field', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.codex/config.toml': [
         '[mcp_servers.docs]',
         'url = "https://example.com/mcp"',
@@ -510,7 +729,7 @@ describe('grokMcpAdapter', () => {
   const adapter = grokMcpAdapter('.grok/config.toml');
 
   it('writes stdio servers with command/args/env and enabled=true, preserving config', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.grok/config.toml': '[models]\ndefault = "grok-build"\n',
     });
 
@@ -537,7 +756,7 @@ describe('grokMcpAdapter', () => {
   });
 
   it('writes HTTP servers with url/headers, keeping the canonical headers key', async () => {
-    const fs = createMemoryFs();
+    const fs = memoryFs();
 
     await adapter.writeServers(fs, [
       {
@@ -558,13 +777,10 @@ describe('grokMcpAdapter', () => {
       headers: { Authorization: 'Bearer tok' },
       enabled: true,
     });
-    expect(servers.sentry.type).toBeUndefined();
-    expect(servers.sentry.transport).toBeUndefined();
-    expect(servers.sentry.http_headers).toBeUndefined();
   });
 
   it('preserves an explicit enabled=false', async () => {
-    const fs = createMemoryFs();
+    const fs = memoryFs();
 
     await adapter.writeServers(fs, [{ name: 'off', command: 'node', enabled: false }]);
 
@@ -574,7 +790,7 @@ describe('grokMcpAdapter', () => {
   });
 
   it('reads stdio and http servers, inferring transport from url presence', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.grok/config.toml': [
         '[mcp_servers.postgres]',
         'command = "npx"',
@@ -613,7 +829,7 @@ describe('grokMcpAdapter', () => {
   });
 
   it('round-trips a server read then written back', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.grok/config.toml': [
         '[mcp_servers.docs]',
         'url = "https://example.com/mcp"',
@@ -633,7 +849,7 @@ describe('grokMcpAdapter', () => {
   });
 
   it('removes only the named server', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.grok/config.toml': [
         '[mcp_servers.keep]',
         'command = "k"',
@@ -658,7 +874,7 @@ describe('opencodeMcpAdapter', () => {
   const adapter = opencodeMcpAdapter('.config/opencode/opencode.json');
 
   it('writes local servers using OpenCode environment and enabled fields', async () => {
-    const fs = createMemoryFs();
+    const fs = memoryFs();
 
     await adapter.writeServers(fs, [
       {
@@ -688,7 +904,7 @@ describe('opencodeMcpAdapter', () => {
   });
 
   it('reads current OpenCode server fields', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/opencode/opencode.json': jsonFile({
         mcp: {
           local: {
@@ -744,7 +960,7 @@ describe('opencodeMcpAdapter', () => {
   });
 
   it('prefers canonical environment when reading local OpenCode servers', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/opencode/opencode.json': jsonFile({
         mcp: {
           local: {
@@ -774,7 +990,7 @@ describe('mimocodeMcpAdapter', () => {
   const adapter = mimocodeMcpAdapter();
 
   it('writes global MiMo Code MCP config using the OpenCode-compatible schema', async () => {
-    const fs = createMemoryFs();
+    const fs = memoryFs();
 
     await adapter.writeServers(fs, [
       {
@@ -817,7 +1033,7 @@ describe('mimocodeMcpAdapter', () => {
   });
 
   it('reads lower-priority MiMo Code config paths', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/mimocode/config.json': jsonFile({
         mcp: {
           globalLegacy: {
@@ -859,7 +1075,7 @@ describe('crushMcpAdapter', () => {
   const adapter = crushMcpAdapter('.config/crush/crush.json');
 
   it('writes servers under the mcp key and preserves unrelated config', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/crush/crush.json': jsonFile({ options: { debug: true } }),
     });
 
@@ -886,7 +1102,7 @@ describe('crushMcpAdapter', () => {
   });
 
   it('maps transport to type when writing servers without a type', async () => {
-    const fs = createMemoryFs({});
+    const fs = memoryFs({});
 
     await adapter.writeServers(fs, [
       {
@@ -907,7 +1123,7 @@ describe('crushMcpAdapter', () => {
   });
 
   it('reads stdio and http servers from the mcp key', async () => {
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.config/crush/crush.json': jsonFile({
         mcp: {
           local: { type: 'stdio', command: 'node', args: ['server.js'] },
@@ -935,7 +1151,7 @@ describe('MCP adapters with prototype-like names and keys', () => {
 
   it.each(unusualNames)('round-trips a JSON server named %s', async (name) => {
     const adapter = passthroughMcpAdapter('.test/mcp.json');
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.test/mcp.json': jsonFile({ mcpServers: { other: { command: 'y' } }, keep: 1 }),
     });
 
@@ -961,7 +1177,7 @@ describe('MCP adapters with prototype-like names and keys', () => {
 
   it.each(unusualNames)('round-trips a TOML server named %s', async (name) => {
     const adapter = codexMcpAdapter();
-    const fs = createMemoryFs();
+    const fs = memoryFs();
     await adapter.writeServers(fs, [{ name, command: 'x' }]);
     expect(await adapter.readServers(fs)).toEqual([{ name, command: 'x' }]);
     await adapter.removeServer(fs, name);
@@ -972,7 +1188,7 @@ describe('MCP adapters with prototype-like names and keys', () => {
     'keeps Bob-only settings of an existing server named %s',
     async (name) => {
       const adapter = bobMcpAdapter();
-      const fs = createMemoryFs({
+      const fs = memoryFs({
         '.bob/settings/mcp.json': `{"mcpServers":{"${name}":{"command":"old","alwaysAllow":["read"]}}}`,
       });
       await adapter.writeServers(fs, [{ name, command: 'new' }]);
@@ -992,7 +1208,7 @@ describe('MCP adapters with prototype-like names and keys', () => {
     async (name) => {
       const adapter = passthroughMcpAdapter('.test/mcp.json');
       const original = '{"mcpServers":{"a":{"command":"y"}}}';
-      const fs = createMemoryFs({ '.test/mcp.json': original });
+      const fs = memoryFs({ '.test/mcp.json': original });
       await adapter.removeServer(fs, name);
       expect(await fs.read('.test/mcp.json')).toBe(original);
     }
@@ -1000,7 +1216,7 @@ describe('MCP adapters with prototype-like names and keys', () => {
 
   it('keeps an own __proto__ key in server fields as data', async () => {
     const adapter = passthroughMcpAdapter('.test/mcp.json');
-    const fs = createMemoryFs({
+    const fs = memoryFs({
       '.test/mcp.json':
         '{"mcpServers":{"s":{"command":"x","env":{"__proto__":{"polluted":"yes"}}}}}',
     });
@@ -1020,7 +1236,7 @@ describe('MCP adapters with prototype-like names and keys', () => {
       toNative: ({ name: _name, ...rest }) => rest,
       fromNative: (name, raw) => ({ name, ...raw }),
     });
-    const fs = createMemoryFs({ '.test/mcp.json': '{}' });
+    const fs = memoryFs({ '.test/mcp.json': '{}' });
     expect(await adapter.readServers(fs)).toEqual([]);
   });
 
@@ -1037,7 +1253,7 @@ describe('MCP adapters with prototype-like names and keys', () => {
       toNative: ({ name: _name, ...rest }) => rest,
       fromNative: (name, raw) => ({ name, ...raw }),
     });
-    const fs = createMemoryFs();
+    const fs = memoryFs();
     await expect(adapter.writeServers(fs, [{ name: 's', command: 'x' }])).rejects.toThrow(
       /Unsafe MCP config key/
     );

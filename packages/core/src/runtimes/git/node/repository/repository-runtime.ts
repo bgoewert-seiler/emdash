@@ -19,6 +19,7 @@ import {
 import type { GitAllocationGraph } from '#runtimes/git/node/allocation/allocation-graph';
 import { expectedGitCommandError } from '#runtimes/git/node/api/errors';
 import { credentialOperationEnv } from '#runtimes/git/node/exec/operation-context';
+import { computeBoundedRefsPatches } from './refs-diff';
 import type { RepositoryResource } from './repository-resource';
 
 type RepositoryModel = typeof gitRepositoryContract.model;
@@ -39,10 +40,11 @@ export class GitRepositoryRuntime {
     const host = expose(
       contract,
       {
-        refs: (key, scope) => this.repositoryState<GitRefsState>(key, 'refs', scope),
-        remotes: (key, scope) => this.repositoryState<GitRemotesState>(key, 'remotes', scope),
+        refs: (key, scope) => this.repositoryState(key, 'refs', scope),
+        remotes: (key, scope) => this.repositoryState(key, 'remotes', scope),
       },
       {
+        publish: { refs: { mode: 'bounded-diff', diff: computeBoundedRefsPatches } },
         mutations: {
           addRemote: (context) => this.run(context.key, (resource) => resource.addRemote(context)),
           removeRemote: (context) =>
@@ -129,19 +131,29 @@ export class GitRepositoryRuntime {
     );
   }
 
-  private async repositoryState<T>(
+  private async repositoryState(
+    selector: RepositorySelector,
+    name: 'refs',
+    scope: Scope
+  ): Promise<Query<GitRefsState>>;
+  private async repositoryState(
+    selector: RepositorySelector,
+    name: 'remotes',
+    scope: Scope
+  ): Promise<Query<GitRemotesState>>;
+  private async repositoryState(
     selector: RepositorySelector,
     name: RepositoryStateName,
     scope: Scope
-  ): Promise<Query<T>> {
+  ): Promise<Query<GitRefsState> | Query<GitRemotesState>> {
     const lease = this.allocations.acquireRepository(selector);
     scope.add(() => lease.release());
     const repository = await lease.ready();
     switch (name) {
       case 'refs':
-        return repository.state('refs') as unknown as Query<T>;
+        return repository.state('refs');
       case 'remotes':
-        return repository.state('remotes') as unknown as Query<T>;
+        return repository.state('remotes');
     }
   }
 

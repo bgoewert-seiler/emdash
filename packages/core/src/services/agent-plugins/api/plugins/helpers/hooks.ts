@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { loopbackCurlCommand, quoteArg } from '#primitives/exec/api';
+import { loopbackCurlCommand, quoteArg, quotePowerShellString } from '#primitives/exec/api';
 
 export type HookCommandOptions = {
   platform?: NodeJS.Platform;
@@ -26,15 +26,8 @@ function hasEmdashMarker(serialized: string): boolean {
 }
 
 /** Filter out emdash-managed entries from a hook array. */
-export function filterUserHooks<T>(entries: T[], stringify?: (entry: T) => string): T[] {
-  const toStr = stringify ?? JSON.stringify;
-  return entries.filter((entry) => !hasEmdashMarker(toStr(entry)));
-}
-
-// ── Internal helpers ────────────────────────────────────────────────────────
-
-function quotePowerShellString(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
+export function filterUserHooks<T>(entries: T[]): T[] {
+  return entries.filter((entry) => !hasEmdashMarker(JSON.stringify(entry)));
 }
 
 type HookPostPayload = 'stdin' | { json: Record<string, string> };
@@ -73,7 +66,7 @@ function makeWindowsHookPostCommand(
   const bodyLine =
     payload === 'stdin'
       ? '$payload = [Console]::In.ReadToEnd()'
-      : `$payload = ${quotePowerShellString(JSON.stringify((payload as { json: Record<string, string> }).json))}`;
+      : `$payload = ${quotePowerShellString(JSON.stringify(payload.json))}`;
   const script = [
     "$ErrorActionPreference = 'SilentlyContinue'",
     'if (-not $env:EMDASH_HOOK_PORT -or -not $env:EMDASH_HOOK_NONCE -or -not $env:EMDASH_PTY_ID) { exit 0 }',
@@ -84,7 +77,7 @@ function makeWindowsHookPostCommand(
       "'Content-Type' = 'application/json'; " +
       "'X-Emdash-Token' = $env:EMDASH_HOOK_NONCE; " +
       "'X-Emdash-Pty-Id' = $env:EMDASH_PTY_ID; " +
-      `'X-Emdash-Event-Type' = '${eventType}' ` +
+      `'X-Emdash-Event-Type' = ${quotePowerShellString(eventType)} ` +
       '} -Body $payload | Out-Null } catch { exit 0 }',
   ].join('; ');
   return makeWindowsPowerShellHookCommand(
@@ -125,8 +118,6 @@ export function makeHookPostCommand(
     ? command
     : `( ${command} ) >/dev/null; printf '%s\\n' ${quoteArg(JSON.stringify(opts.stdoutJson), 'posix')}`;
 }
-
-// ── Public command builders ─────────────────────────────────────────────────
 
 /**
  * Standard stdin-piped hook command.

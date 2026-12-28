@@ -199,7 +199,7 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
     entry.hostScope = undefined;
     entry.project = undefined;
     entry.state.set({ kind: 'absent' });
-    if (cause !== 'deletion' && cause !== 'owner-released' && cause !== 'shutdown') {
+    if (cause !== 'deletion') {
       await this.initializeEntry(entry);
     }
     for (const result of cleanup) {
@@ -323,7 +323,10 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
         if (value.kind === 'ready') {
           this.startAttempt(entry, value.generation);
         } else if (entry.attempt) {
-          void this.cancelAttempt(entry);
+          // Leaving ready interrupts the attempt without failing it. A Retry or a system resume
+          // re-checks the Host and returns to ready on the same generation, so that generation
+          // must stay available to the next attempt.
+          void this.cancelAttempt(entry, { retryInGeneration: true });
         }
       },
       { scope: hostScope, immediate: true }
@@ -414,11 +417,14 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
         !ready.success ||
         ready.data.generation !== attempt.hostGeneration
       ) {
-        if (entry.attempt === attempt) {
+        uncommittedProvider = undefined;
+        try {
+          // Disposal stops the project's tasks and previews, so it must end before a new attempt
+          // can attach and start others.
+          await opened.data.dispose();
+        } finally {
           this.rejectStaleAttempt(entry, attempt, currentProject);
         }
-        uncommittedProvider = undefined;
-        await opened.data.dispose();
         return;
       }
       entry.attempt = undefined;
@@ -482,22 +488,24 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
     if (entry.attempt !== attempt) return;
     entry.attempt = undefined;
     entry.project = currentProject;
-    entry.state.set({
-      kind: 'absent',
-      attemptedHostGeneration: attempt.hostGeneration,
-    });
+    // The attempt used an outdated record, so this generation stays open for the current one.
+    entry.state.set({ kind: 'absent' });
     void attempt.scope.dispose();
     if (currentProject) this.bindHost(entry, currentProject);
   }
 
-  private async cancelAttempt(entry: AttachmentEntry): Promise<void> {
+  private async cancelAttempt(
+    entry: AttachmentEntry,
+    options: { retryInGeneration?: boolean } = {}
+  ): Promise<void> {
     const attempt = entry.attempt;
     if (!attempt) return;
     entry.attempt = undefined;
-    entry.state.set({
-      kind: 'absent',
-      attemptedHostGeneration: attempt.hostGeneration,
-    });
+    entry.state.set(
+      options.retryInGeneration
+        ? { kind: 'absent' }
+        : { kind: 'absent', attemptedHostGeneration: attempt.hostGeneration }
+    );
     await attempt.scope.dispose();
   }
 

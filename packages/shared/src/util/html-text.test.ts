@@ -88,7 +88,6 @@ describe('htmlToText', () => {
       'one\ntwo\nthree\n\na\nb\n'
     );
     expect(htmlToText('a&nbsp;b c')).toBe('a b c');
-    expect(htmlToText('a&nbsp;b', { normalizeNbsp: false })).toBe('a\u00a0b');
   });
 
   it('ignores doctype and processing instructions', () => {
@@ -105,6 +104,21 @@ describe('htmlToText', () => {
     expect(
       htmlToText('<table><tr><th>Key</th><th>Value</th></tr><tr><td>a</td><td>b</td></tr></table>')
     ).toBe('Key\tValue\na\tb\n');
+  });
+
+  it('keeps one tab between cells when a cell is empty or ends in whitespace', () => {
+    expect(htmlToText('<table><tr><td></td><td>b</td><td>c</td></tr></table>')).toBe('\tb\tc\n');
+    expect(htmlToText('<table><tr><td>a</td><td></td><td>c</td></tr></table>')).toBe('a\t\tc\n');
+    expect(htmlToText('<table><tr><td>a </td><td>b</td></tr></table>')).toBe('a \tb\n');
+    expect(htmlToText('<tr><td>a</td><td>b</td></tr><tr><td>c</td></tr>')).toBe('a\tb\nc\n');
+  });
+
+  it('keeps the outer row tabs around a nested table', () => {
+    expect(
+      htmlToText(
+        '<table><tr><td><table><tr><td>inner</td></tr></table>tail</td><td>next</td></tr></table>'
+      )
+    ).toBe('inner\ntail\tnext\n');
   });
 
   it('starts block elements on their own line without doubling breaks', () => {

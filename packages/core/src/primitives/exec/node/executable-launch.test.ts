@@ -1,7 +1,31 @@
 import { describe, expect, it } from 'vitest';
-import { planExecutableLaunch } from './executable-launch';
+import {
+  planExecutableLaunch,
+  resolveCmdExecutable,
+  withWindowsSafeExeSearchEnv,
+} from './executable-launch';
+import { planShellLaunch } from './shell-launch';
 
 describe('planExecutableLaunch', () => {
+  it('rejects a POSIX ComSpec path on a Windows host', () => {
+    expect(
+      resolveCmdExecutable({ ComSpec: '/evil/cmd.exe', SystemRoot: 'C:\\Windows' }, 'win32')
+    ).toBe('C:\\Windows\\System32\\cmd.exe');
+  });
+
+  it('falls back from a relative ComSpec to the absolute System32 command shell', () => {
+    expect(
+      planShellLaunch({
+        platform: 'win32',
+        commandLine: 'echo safe',
+        env: { ComSpec: '.\\evil.cmd', SystemRoot: 'C:\\Windows' },
+      })
+    ).toMatchObject({
+      kind: 'windows-command-line',
+      executable: 'C:\\Windows\\System32\\cmd.exe',
+    });
+  });
+
   it('keeps POSIX argv as a direct launch', () => {
     expect(
       planExecutableLaunch({
@@ -14,6 +38,47 @@ describe('planExecutableLaunch', () => {
       invocation: { kind: 'argv', executable: 'provider', argv: ['', 'hello world'] },
       cwd: '/workspace',
       diagnostics: [],
+    });
+  });
+
+  it('preserves an already quoted command for POSIX and Windows shell paths', () => {
+    const commandLine = '"echo hello"';
+
+    expect(
+      planShellLaunch({
+        platform: 'linux',
+        commandLine,
+        env: {},
+      })
+    ).toEqual({ kind: 'argv', executable: '/bin/sh', argv: ['-c', commandLine] });
+
+    expect(
+      planShellLaunch({
+        platform: 'win32',
+        commandLine,
+        env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      })
+    ).toEqual({
+      kind: 'windows-command-line',
+      executable: 'C:\\Windows\\System32\\cmd.exe',
+      rawArguments: '/d /s /c ""echo hello""',
+    });
+
+    expect(
+      planShellLaunch({
+        platform: 'win32',
+        commandLine,
+        env: {},
+        shellProfile: {
+          executable: 'C:\\Program Files\\PowerShell\\pwsh.exe',
+          family: 'powershell',
+          commandArgs: ['-Command'],
+        },
+      })
+    ).toEqual({
+      kind: 'argv',
+      executable: 'C:\\Program Files\\PowerShell\\pwsh.exe',
+      argv: ['-Command', commandLine],
     });
   });
 
@@ -37,7 +102,7 @@ describe('planExecutableLaunch', () => {
         'space trailing\\',
         'ユニコード',
         '/c',
-        'x & echo injected',
+        'x & echo y',
       ],
       cwd: 'C:\\Work Space',
       env: {
@@ -53,10 +118,11 @@ describe('planExecutableLaunch', () => {
         kind: 'windows-command-line',
         executable: 'C:\\Windows\\System32\\cmd.exe',
         rawArguments:
-          '/d /s /c ""C:\\Program Files\\npm shims\\provider.CMD" "" "hello world" "embedded^"quote" "%%TOKEN%%" "bang^^!" "caret^^" "ampersand^&" "pipe^|" "less^<" "greater^>" "^(parentheses^)" "space trailing\\" ユニコード /c "x ^& echo injected""',
+          '/e:ON /v:OFF /d /c ""C:\\Program Files\\npm shims\\provider.CMD" "" "hello world" "embedded""quote" "%%cd:~,%"T"OKEN%%cd:~,%" "bang!" "caret^" "ampersand&" "pipe|" "less<" "greater>" "(parentheses)" "space trailing\\\\" "ユニコード" "/c" "x & echo y""',
       },
       cwd: 'C:\\Work Space',
       diagnostics: [],
+      resolvedExecutable: provider,
     });
   });
 
@@ -96,6 +162,22 @@ describe('planExecutableLaunch', () => {
     expect(plan).toMatchObject({
       invocation: { kind: 'argv', executable: bare, argv: ['run'] },
       diagnostics: [],
+    });
+  });
+
+  it('preserves an unresolved command as a direct spawn failure', () => {
+    const plan = planExecutableLaunch({
+      platform: 'win32',
+      command: 'missing-provider',
+      args: ['a&b', '%PATH%', 'a\\"b', 'trailing\\'],
+      env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      fileExists: () => false,
+    });
+
+    expect(plan.invocation).toEqual({
+      kind: 'argv',
+      executable: 'missing-provider',
+      argv: ['a&b', '%PATH%', 'a\\"b', 'trailing\\'],
     });
   });
 
@@ -279,5 +361,79 @@ describe('planExecutableLaunch', () => {
     });
 
     expect(plan.invocation.executable).toBe('C:\\Windows\\System32\\cmd.exe');
+  });
+
+  it('does not search the working directory or relative PATH entries for bare commands', () => {
+    const candidates: string[] = [];
+    const plan = planExecutableLaunch({
+      platform: 'win32',
+      command: 'git',
+      args: [],
+      cwd: 'C:\\evil-repo',
+      env: { PATH: '.;C:\\Tools' },
+      fileExists: (candidate) => {
+        candidates.push(candidate);
+        return candidate === 'C:\\evil-repo\\git.exe';
+      },
+    });
+
+    expect(plan.invocation).toMatchObject({ executable: 'git', kind: 'argv' });
+    expect(plan.diagnostics).toEqual([{ type: 'command-not-found', command: 'git' }]);
+    expect(candidates).toEqual([
+      'C:\\Tools\\git.COM',
+      'C:\\Tools\\git.EXE',
+      'C:\\Tools\\git.BAT',
+      'C:\\Tools\\git.CMD',
+      'C:\\Tools\\git',
+    ]);
+  });
+
+  it('continues PATH lookup when an earlier executable check is denied', () => {
+    const plan = planExecutableLaunch({
+      platform: 'win32',
+      command: 'git',
+      args: [],
+      env: { PATH: 'C:\\blocked;C:\\safe' },
+      fileExists: (candidate) => {
+        if (candidate.startsWith('C:\\blocked\\')) {
+          throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+        }
+        return candidate === 'C:\\safe\\git.EXE';
+      },
+    });
+
+    expect(plan.invocation).toMatchObject({ executable: 'C:\\safe\\git.EXE' });
+    expect(plan.diagnostics).toEqual([]);
+  });
+
+  it('treats drive-relative commands as explicit paths', () => {
+    const plan = planExecutableLaunch({
+      platform: 'win32',
+      command: 'C:tools\\git.exe',
+      args: [],
+      cwd: 'C:\\work',
+      env: { PATH: 'C:\\safe' },
+      fileExists: (candidate) => candidate === 'C:\\work\\tools\\git.exe',
+    });
+
+    expect(plan.invocation).toMatchObject({ executable: 'C:\\work\\tools\\git.exe' });
+  });
+
+  it('removes case variants of the libuv cwd-search opt-out before setting the safe value', () => {
+    expect(
+      withWindowsSafeExeSearchEnv(
+        { Path: 'C:\\safe', noDefaultCurrentDirectoryInExePath: '0', Other: 'x' },
+        'win32'
+      )
+    ).toEqual({ Path: 'C:\\safe', Other: 'x', NoDefaultCurrentDirectoryInExePath: '1' });
+  });
+
+  it('strips relative and drive-relative Windows PATH entries', () => {
+    expect(
+      withWindowsSafeExeSearchEnv(
+        { PATH: '.;\\tmp\\bin;"C:\\Tools"', Path: 'C:\\Duplicate' },
+        'win32'
+      )
+    ).toEqual({ PATH: '"C:\\Tools"', NoDefaultCurrentDirectoryInExePath: '1' });
   });
 });

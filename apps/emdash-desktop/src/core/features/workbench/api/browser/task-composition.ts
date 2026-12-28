@@ -175,6 +175,7 @@ export class TaskComposition {
         );
       },
     });
+    this.paneLayout.prepareHydration();
     this._disposers.push(
       getNavigation().attachParticipant(taskRef, new TaskNavigationParticipant(this.paneLayout))
     );
@@ -294,14 +295,20 @@ export class TaskComposition {
 
   private async hydrateAndSeedPaneLayout(): Promise<void> {
     if (this._paneHydrated) return;
-    await this._conversations.list.load();
-    // Persisted pane state must be loaded before hydrate() reads it; the
-    // conversations-list await above is not a reliable ordering guarantee.
-    // hydrate() also awaits the memento's own ready internally, so restore
-    // can never silently skip on slow hydration.
-    await this.space.ready;
-    await this.paneLayout.hydrate();
-    this._paneHydrated = true;
+    this.paneLayout.prepareHydration();
+    try {
+      await this._conversations.list.load();
+      // Persisted pane state must be loaded before hydrate() reads it; the
+      // conversations-list await above is not a reliable ordering guarantee.
+      // hydrate() also awaits the memento's own ready internally, so restore
+      // can never silently skip on slow hydration.
+      await this.space.ready;
+      await this.paneLayout.hydrate();
+      this._paneHydrated = true;
+    } catch (error) {
+      this.paneLayout.releasePendingOpens();
+      throw error;
+    }
 
     if (this.paneLayout.focusedPane.tabOrder.length !== 0) return;
     runInAction(() => {
@@ -329,6 +336,7 @@ export class TaskComposition {
       workspaceSshConnectionId: sshConnectionId,
     } = this._taskStore;
     if (this._taskStore.state !== 'provisioned' || workspaceId !== this.workspaceId || !path) {
+      this.paneLayout.releasePendingOpens();
       this.suspend();
       this.releaseWorkspace();
       return;
@@ -383,21 +391,25 @@ export class TaskComposition {
     workspace: WorkspaceStore,
     workspaceId: string
   ): Promise<void> {
-    this.previewServers = new PreviewServerStore({
+    const previewServers = new PreviewServerStore({
       projectId: this.projectId,
       workspaceId,
       connectionId: workspace.sshConnectionId,
       hostAccess: this._terminals.hostAccess,
     });
-    this.previewServers.start();
+    this.previewServers = previewServers;
+    previewServers.start();
 
     try {
       await this.hydrateAndSeedPaneLayout();
     } catch (error) {
       log.error('Failed to hydrate task pane layout:', error);
     }
-    if (this._workspace !== workspace || this._acquiredWorkspaceId !== workspaceId) {
+    // `suspend` drops the preview servers, so another instance (or none) means this run is stale.
+    // `initialize` did nothing while it was pending: start over for the current workspace.
+    if (this.previewServers !== previewServers) {
       this._initializing = false;
+      this.initialize();
       return;
     }
     const gitCheckout = workspace.get(gitCheckoutStoreToken);

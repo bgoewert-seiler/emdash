@@ -28,8 +28,22 @@ describe('classifyTranscriptLink', () => {
     ['README.md:42', 'README.md', 42],
     ['src/app.ts#L42', 'src/app.ts', 42],
     ['src/app.ts#L42C7', 'src/app.ts', 42],
+    ['src/app.ts:42-51', 'src/app.ts', 42],
+    ['README.md:42-51', 'README.md', 42],
+    ['src/app.ts#L42-L51', 'src/app.ts', 42],
+    ['src/app.ts#L42-51', 'src/app.ts', 42],
+    ['src/app.ts#L42C7-L51C3', 'src/app.ts', 42],
   ])('retains the line in the file href %s', (href, path, line) => {
     expect(classifyTranscriptLink(href)).toEqual({ kind: 'workspace-file', path, line });
+  });
+
+  it.each([
+    ['src/my%20file.ts:3', { path: 'src/my file.ts', line: 3 }],
+    ['/repo/caf%C3%A9.md#L2', { path: '/repo/café.md', line: 2 }],
+    ['docs/issue%231.md', { path: 'docs/issue#1.md' }],
+    ['a%ZZ.ts', { path: 'a%ZZ.ts' }],
+  ])('decodes percent-encoded file links: %s', (href, target) => {
+    expect(classifyTranscriptLink(href)).toEqual({ kind: 'workspace-file', ...target });
   });
 
   it.each(['src/app.ts:0', 'src/app.ts:9007199254740992'])(
@@ -78,6 +92,20 @@ describe('createTranscriptFileCommands', () => {
     });
 
     expect(openFile).toHaveBeenCalledWith('project-1', 'task-1', 'src/app.ts', { line: 42 });
+  });
+
+  it('forwards the literal hint only for the marked mention', () => {
+    const open = vi.fn(async () => {});
+    const commands = createTranscriptFileCommands({ projectId: 'p', taskId: 't' }, open);
+    const path = String.raw`src/a\plain.ts`;
+    commands.openMentionFile(path, true);
+    commands.openMentionFile(path);
+    commands.onOpenFile({ path, itemId: 'm', source: 'diff' });
+    expect(open.mock.calls).toStrictEqual([
+      ['p', 't', path, { literalBackslash: true }],
+      ['p', 't', path],
+      ['p', 't', path],
+    ]);
   });
 
   it('opens every chat file source and file mention in the adjacent pane', () => {

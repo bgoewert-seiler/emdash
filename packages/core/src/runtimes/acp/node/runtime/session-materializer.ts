@@ -373,7 +373,7 @@ export class SessionMaterializer {
         continue;
       }
       if (!fresh || chosen !== undefined || option.currentValue !== from) continue;
-      const applied = await record.cell.setOption(id, to);
+      const applied = await record.cell.setOption(id, to, entry.optionLimits());
       if (!applied.success)
         throw new Error(`Could not apply ${id}: ${JSON.stringify(applied.error)}`);
     }
@@ -397,7 +397,7 @@ export class SessionMaterializer {
           continue;
         }
         if (option.currentValue === value) continue;
-        const applied = await record.cell.setOption(id, value);
+        const applied = await record.cell.setOption(id, value, entry.optionLimits());
         if (!applied.success)
           throw new Error(`Could not apply ${id}: ${JSON.stringify(applied.error)}`);
       }
@@ -409,6 +409,8 @@ export class SessionMaterializer {
     { providerId, env }: AcpStartInput,
     connection: AcpConnectionEntry
   ) {
+    const mcp = this.deps.agentHost.get(providerId)?.capabilities.mcp;
+    if (mcp?.kind === 'supported' && mcp.agentLoadsConfig) return [];
     try {
       const result = await this.deps.agentHost.readMcpServers(providerId, env);
       if (!result.success) {

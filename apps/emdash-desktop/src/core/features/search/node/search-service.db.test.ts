@@ -69,6 +69,13 @@ describe('SearchService entity index updates', () => {
       getSearchExclusions: async () => [],
     });
     service.initialize();
+    // Create events follow persistence. Seed after backfill so only the events populate the index.
+    fixture.sqlite.exec(`
+      INSERT INTO tasks (id, project_id, name, status)
+        VALUES ('task-1', 'project-1', 'Triage Alpha', 'in_progress');
+      INSERT INTO conversations (id, project_id, task_id, title, location)
+        VALUES ('conversation-1', 'project-1', 'task-1', 'Triage Alpha', 'local');
+    `);
   });
 
   afterEach(() => {
@@ -167,6 +174,26 @@ describe('SearchService entity index updates', () => {
       await expect(search('task', 'Triage')).resolves.toEqual([]);
     }
   );
+
+  it('renaming an archived task keeps it out of the index', async () => {
+    taskEvents.callHookSync('task:updated', task);
+    await expect(search('task', 'Triage')).resolves.toHaveLength(1);
+    taskEvents.callHookSync('task:archived', task.id, task.projectId);
+
+    taskEvents.callHookSync('task:updated', {
+      ...task,
+      name: 'Triage Renamed',
+      archivedAt: '2026-01-02',
+    });
+    expect(indexRows('task', task.id)).toEqual([]);
+    await expect(search('task', 'Triage')).resolves.toEqual([]);
+
+    // Restoring it puts it back under its new name.
+    taskEvents.callHookSync('task:updated', { ...task, name: 'Triage Renamed' });
+    await expect(search('task', 'Triage')).resolves.toEqual([
+      expect.objectContaining({ id: task.id, title: 'Triage Renamed' }),
+    ]);
+  });
 
   it('replaces repeated project inserts without removing another entity with the same ID', async () => {
     const project: Project = {

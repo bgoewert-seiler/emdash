@@ -2,7 +2,7 @@ import { InlineMarkdown } from '@emdash/ui/react/components';
 import { Button, Combobox, Select, Tooltip } from '@emdash/ui/react/primitives';
 import { ExternalLink, Link, Loader2 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import { type ReactNode, useCallback, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useRef, useState } from 'react';
 import {
   providerAccountReportingState,
   type ProviderAccountReportingState,
@@ -112,9 +112,6 @@ export function IssueRow({ issue, linkedTo }: { issue: LinkedIssue; linkedTo?: L
 
 export type IssueSelectorTriggerContext = {
   issueProvider: LinkedIssue['provider'] | null;
-  connectedProviderCount: number;
-  isProviderDisabled: (p: LinkedIssue['provider']) => boolean;
-  setSelectedIssueProvider: (p: LinkedIssue['provider']) => void;
 };
 
 export interface IssueSelectorProps {
@@ -122,7 +119,6 @@ export interface IssueSelectorProps {
   onValueChange: (issue: LinkedIssue | null) => void;
   projectId?: string;
   repositoryUrl: string;
-  projectPath?: string;
   /** Skip "already linked" indicator for this task — useful when re-selecting the same task's issue. */
   excludeTaskId?: string;
   disabled?: boolean;
@@ -133,7 +129,6 @@ export interface IssueSelectorProps {
 export const IssueSelector = observer(function IssueSelector({
   projectId,
   repositoryUrl,
-  projectPath = '',
   value,
   onValueChange,
   excludeTaskId,
@@ -143,10 +138,9 @@ export const IssueSelector = observer(function IssueSelector({
 }: IssueSelectorProps) {
   const linkedIssueMap = getLinkedIssueMap(projectId, excludeTaskId);
   const { integrationById, integrations } = useIntegrationsContext();
-  const issueProviderOrder = useMemo(
-    () => integrations.filter(isIssueIntegration).map((integration) => integration.id),
-    [integrations]
-  );
+  const issueProviderOrder = integrations
+    .filter(isIssueIntegration)
+    .map((integration) => integration.id);
   const {
     issues,
     error,
@@ -158,7 +152,7 @@ export const IssueSelector = observer(function IssueSelector({
     connectedProviderCount,
     handleSetSearchTerm,
     setSelectedIssueProvider,
-  } = useIssueSearch(repositoryUrl, projectPath, projectId);
+  } = useIssueSearch(repositoryUrl, projectId);
   const entityName = issueTerms(issueProvider);
 
   // §7 reporting matrix over the resolver provenance the Wire payload
@@ -179,15 +173,12 @@ export const IssueSelector = observer(function IssueSelector({
   const providerSelectOpenRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const handleSelectIssueProvider = useCallback(
-    (provider: LinkedIssue['provider']) => {
-      setSelectedIssueProvider(provider);
-      if (value?.provider !== provider) {
-        onValueChange(null);
-      }
-    },
-    [setSelectedIssueProvider, value, onValueChange]
-  );
+  const handleSelectIssueProvider = (provider: LinkedIssue['provider']) => {
+    setSelectedIssueProvider(provider);
+    if (value?.provider !== provider) {
+      onValueChange(null);
+    }
+  };
 
   const leftAddon = issueProvider ? (
     connectedProviderCount > 1 ? (
@@ -225,27 +216,20 @@ export const IssueSelector = observer(function IssueSelector({
     )
   ) : null;
 
-  const triggerContext: IssueSelectorTriggerContext = {
-    issueProvider,
-    connectedProviderCount,
-    isProviderDisabled,
-    setSelectedIssueProvider,
-  };
-
   const selectedContent = value ? (
     renderSelectedValue ? (
       renderSelectedValue(value)
     ) : (
-      <div className="hover:bg-muted/30 flex w-full min-w-0 items-start rounded-md border border-border p-3 text-left text-sm hover:shadow-xs">
+      <div className="flex w-full min-w-0 items-start rounded-md border border-border p-3 text-left text-sm hover:bg-muted/30 hover:shadow-xs">
         <SelectedIssueValue issue={value} />
       </div>
     )
   ) : null;
 
   const placeholderContent = renderPlaceholder ? (
-    renderPlaceholder(triggerContext)
+    renderPlaceholder({ issueProvider })
   ) : (
-    <div className="hover:bg-muted/30 flex h-6 w-full items-center justify-center gap-1 rounded-md border border-dashed border-border p-3 text-center text-sm text-foreground-passive hover:shadow-xs">
+    <div className="flex h-6 w-full items-center justify-center gap-1 rounded-md border border-dashed border-border p-3 text-center text-sm text-foreground-passive hover:bg-muted/30 hover:shadow-xs">
       Click to link {entityName.article} {entityName.singular}
     </div>
   );
@@ -265,7 +249,7 @@ export const IssueSelector = observer(function IssueSelector({
           onInputValueChange={(val: string, { reason }: { reason: string }) => {
             if (reason !== 'item-press') handleSetSearchTerm(val);
           }}
-          disabled={disabled || !hasAnyIntegration}
+          disabled={disabled}
           open={comboboxOpen}
           onOpenChange={(open) => {
             if (!open && providerSelectOpenRef.current) return;
@@ -275,9 +259,7 @@ export const IssueSelector = observer(function IssueSelector({
           <Combobox.Trigger
             render={
               <button className="flex w-full min-w-0 text-left outline-none">
-                <Combobox.Value placeholder={placeholderContent}>
-                  {value ? selectedContent : null}
-                </Combobox.Value>
+                <Combobox.Value placeholder={placeholderContent}>{selectedContent}</Combobox.Value>
               </button>
             }
           />
@@ -299,7 +281,6 @@ export const IssueSelector = observer(function IssueSelector({
               placeholder={`Search ${
                 issueProvider ? getIntegrationName(integrationById, issueProvider) : 'issues'
               }...`}
-              disabled={!hasAnyIntegration}
             />
             <Combobox.Empty>
               {accountState && accountState.kind !== 'silent' ? (
@@ -360,7 +341,7 @@ export function SelectedIssueValue({ issue }: { issue: LinkedIssue }) {
           <div className="flex w-full min-w-0 flex-col gap-1 pr-1.5">
             <span className="mt-0.5 flex items-center justify-between gap-2">
               <span className="group flex min-w-0 items-center gap-1">
-                <div className="text-muted-foreground min-w-0 truncate">{issue.title}</div>
+                <div className="min-w-0 truncate text-muted-foreground">{issue.title}</div>
                 <button
                   className="opacity-0 group-hover:opacity-100"
                   disabled={!issue.url}

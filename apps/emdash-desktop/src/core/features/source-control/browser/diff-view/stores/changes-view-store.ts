@@ -2,6 +2,15 @@ import { computed, makeObservable, observable, reaction, runInAction, when } fro
 import { type PrStore } from '@core/features/source-control/api/browser/stores/pr-store';
 import { type GitCheckoutStore } from '../../stores/git-checkout-store';
 
+type CommitPhase =
+  | 'idle'
+  | 'committing'
+  | 'commit-only-done'
+  | 'committed'
+  | 'pushing'
+  | 'pushed'
+  | 'opening-pr';
+
 export type SelectionState = 'all' | 'none' | 'partial';
 
 export interface ExpandedSections {
@@ -24,6 +33,27 @@ export interface ExpandedSectionsPersistence {
 const ALL_EXPANDED: ExpandedSections = { unstaged: true, staged: true, pullRequests: true };
 
 export class ChangesViewStore {
+  // The Changed and Staged cards are mutually exclusive. Keep their draft and
+  // in-flight action together for this task's checkout, outside persisted preferences.
+  readonly commitDraft = observable({
+    title: '',
+    description: '',
+    phase: 'idle' as CommitPhase,
+    setTitle(value: string) {
+      this.title = value;
+    },
+    setDescription(value: string) {
+      this.description = value;
+    },
+    setPhase(phase: CommitPhase) {
+      this.phase = phase;
+    },
+    clear() {
+      this.title = '';
+      this.description = '';
+    },
+  });
+
   unstagedSelection = observable.set<string>();
   stagedSelection = observable.set<string>();
 
@@ -105,42 +135,18 @@ export class ChangesViewStore {
           const next = { ...this.expandedSections };
           let changed = false;
 
-          if (curr.unstaged === 0 && prev.unstaged > 0) {
-            next.unstaged = false;
-            changed = true;
-          } else if (curr.unstaged > 0 && prev.unstaged === 0) {
-            if (this._suppressAutoExpand.has('unstaged')) {
-              this._suppressAutoExpand.delete('unstaged');
-            } else {
-              next.unstaged = true;
+          for (const key of ['unstaged', 'staged', 'pullRequests'] as const) {
+            if (curr[key] === 0 && prev[key] > 0) {
+              next[key] = false;
               changed = true;
+            } else if (curr[key] > 0 && prev[key] === 0) {
+              if (this._suppressAutoExpand.has(key)) this._suppressAutoExpand.delete(key);
+              else {
+                next[key] = true;
+                changed = true;
+              }
             }
           }
-
-          if (curr.staged === 0 && prev.staged > 0) {
-            next.staged = false;
-            changed = true;
-          } else if (curr.staged > 0 && prev.staged === 0) {
-            if (this._suppressAutoExpand.has('staged')) {
-              this._suppressAutoExpand.delete('staged');
-            } else {
-              next.staged = true;
-              changed = true;
-            }
-          }
-
-          if (curr.pullRequests === 0 && prev.pullRequests > 0) {
-            next.pullRequests = false;
-            changed = true;
-          } else if (curr.pullRequests > 0 && prev.pullRequests === 0) {
-            if (this._suppressAutoExpand.has('pullRequests')) {
-              this._suppressAutoExpand.delete('pullRequests');
-            } else {
-              next.pullRequests = true;
-              changed = true;
-            }
-          }
-
           if (changed) this.setSections(next);
         }
       )
@@ -245,6 +251,7 @@ export class ChangesViewStore {
   }
 
   dispose(): void {
+    this.commitDraft.clear();
     for (const dispose of this._disposeReactions) dispose();
     this._disposeReactions = [];
   }

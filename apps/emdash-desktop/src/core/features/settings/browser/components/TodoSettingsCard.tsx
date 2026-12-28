@@ -20,7 +20,7 @@ const TodoSettingsCard: React.FC = () => {
 
   return (
     <SettingsCard>
-      <SeparatedList gap="1rem" direction="column">
+      <SeparatedList gap="1rem">
         <ValidatedTextSetting
           title="TODO.md files"
           description="The most TODO.md files read for checklist items, in path order."

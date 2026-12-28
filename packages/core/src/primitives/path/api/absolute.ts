@@ -1,6 +1,6 @@
 import { err, ok, type Result } from '@emdash/shared';
 import { incompatibleRoot, invalidPath, outsideRoot, type PathError } from './errors';
-import { normalizeSegmentStack, splitPosixInput, splitWindowsInput } from './segments';
+import { normalizeSegmentStack, splitPosixInput, validateSegment } from './segments';
 import { comparisonKeyForAbsolutePath, createPathProfile } from './semantics';
 import type { HostAbsolutePath, HostPathRoot, PathProfile } from './types';
 
@@ -10,7 +10,6 @@ export type ParseAbsoluteOptions = Readonly<{
 
 export type FormatAbsoluteOptions = Readonly<{
   separator?: '/' | '\\';
-  trailingSlash?: 'strip' | 'keep';
 }>;
 
 export function parseAbsolute(
@@ -49,31 +48,19 @@ export function formatAbsolute(
   // such as `src\literal` into its neighbours and the result would not parse
   // back to the same path.
   const separator = path.root.kind === 'posix' ? '/' : (options.separator ?? '/');
-  const trailingSlash = options.trailingSlash ?? 'strip';
   const joinSegments = (segments: readonly string[]) => segments.join(separator);
   const suffix = path.segments.length > 0 ? joinSegments(path.segments) : '';
-  const trailing = trailingSlash === 'keep' && path.segments.length === 0 ? separator : '';
 
   switch (path.root.kind) {
     case 'posix':
       return suffix ? `/${suffix}` : '/';
     case 'drive':
-      return suffix
-        ? `${path.root.driveLetter}:${separator}${suffix}`
-        : `${path.root.driveLetter}:${separator}`;
+      return `${path.root.driveLetter}:${separator}${suffix}`;
     case 'unc': {
       const prefix = `${separator}${separator}${path.root.server}${separator}${path.root.share}`;
-      return suffix ? `${prefix}${separator}${suffix}` : `${prefix}${trailing}`;
+      return suffix ? `${prefix}${separator}${suffix}` : prefix;
     }
   }
-}
-
-export function tryParseAbsolute(
-  input: string,
-  options: ParseAbsoluteOptions = {}
-): HostAbsolutePath | null {
-  const parsed = parseAbsolute(input, options);
-  return parsed.success ? parsed.data : null;
 }
 
 export function absoluteRootEquals(a: HostPathRoot, b: HostPathRoot): boolean {
@@ -108,7 +95,6 @@ export function joinAbsolute(
     {
       normalization: 'preserve',
       allowBackslash,
-      allowRootEscape: false,
     }
   );
   if (!normalized.success) return normalized;
@@ -145,7 +131,6 @@ function parsePosixAbsolute(
   const segments = normalizeSegmentStack(splitPosixInput(input).slice(1), input, {
     normalization: profile.unicodeNormalization,
     allowBackslash: true,
-    allowRootEscape: false,
   });
   if (!segments.success) return segments;
   return ok({ root: { kind: 'posix' }, segments: segments.data });
@@ -163,10 +148,9 @@ function parseWindowsAbsolute(
     return err(invalidPath(input, 'Path must be Windows drive or UNC absolute'));
   }
   const driveLetter = driveMatch[1].toUpperCase();
-  const segments = normalizeSegmentStack(splitWindowsInput(windowsInput.slice(3)), input, {
+  const segments = normalizeSegmentStack(splitPosixInput(windowsInput.slice(3)), input, {
     normalization: profile.unicodeNormalization,
     allowBackslash: false,
-    allowRootEscape: false,
   });
   if (!segments.success) return segments;
   return ok({ root: { kind: 'drive', driveLetter }, segments: segments.data });
@@ -177,33 +161,30 @@ function parseUncAbsolute(
   windowsInput: string,
   profile: PathProfile
 ): Result<HostAbsolutePath, PathError> {
-  const parts = splitWindowsInput(windowsInput).filter((part) => part.length > 0);
+  const parts = splitPosixInput(windowsInput).filter((part) => part.length > 0);
   if (parts.length < 2) return err(invalidPath(input, 'UNC path must include server and share'));
   const [server, share, ...rawSegments] = parts;
-  const normalizedServer = normalizeSegmentStack([server], input, {
+  const normalizedServer = validateSegment(server, input, {
     normalization: profile.unicodeNormalization,
     allowBackslash: false,
-    allowRootEscape: false,
   });
   if (!normalizedServer.success) return normalizedServer;
-  const normalizedShare = normalizeSegmentStack([share], input, {
+  const normalizedShare = validateSegment(share, input, {
     normalization: profile.unicodeNormalization,
     allowBackslash: false,
-    allowRootEscape: false,
   });
   if (!normalizedShare.success) return normalizedShare;
   const segments = normalizeSegmentStack(rawSegments, input, {
     normalization: profile.unicodeNormalization,
     allowBackslash: false,
-    allowRootEscape: false,
   });
   if (!segments.success) return segments;
   return ok({
-    root: { kind: 'unc', server: normalizedServer.data[0], share: normalizedShare.data[0] },
+    root: { kind: 'unc', server: normalizedServer.data, share: normalizedShare.data },
     segments: segments.data,
   });
 }
 
-function isWindowsAbsolute(input: string): boolean {
+export function isWindowsAbsolute(input: string): boolean {
   return /^[A-Za-z]:[\\/]/u.test(input) || /^[/\\]{2}[^/\\]+[/\\][^/\\]+/u.test(input);
 }

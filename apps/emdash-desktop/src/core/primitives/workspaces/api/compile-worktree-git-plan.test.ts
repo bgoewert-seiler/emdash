@@ -18,8 +18,6 @@ function prBranch(overrides: Partial<Extract<GitHalf, { kind: 'pr-branch' }>> = 
   };
 }
 
-// ─── Non-PR presets: outputs equivalent to the retired compileRegistryGitSpec ─
-
 describe('compileWorktreeGitPlan — non-PR git configs', () => {
   it('compiles create-branch from a local source branch', () => {
     const plan = compileWorktreeGitPlan(
@@ -50,21 +48,7 @@ describe('compileWorktreeGitPlan — non-PR git configs', () => {
     const plan = compileWorktreeGitPlan({ kind: 'use-branch', branchName: 'main' }, context);
     expect(plan).toEqual({ branch: 'main', baseRef: 'main' });
   });
-
-  it('emits no gitSetup for non-PR configs', () => {
-    const plan = compileWorktreeGitPlan(
-      {
-        kind: 'create-branch',
-        branchName: 'feature/x',
-        fromBranch: { type: 'local', branch: 'main' },
-      },
-      context
-    );
-    expect(plan.gitSetup).toBeUndefined();
-  });
 });
-
-// ─── checkout-pr, same-repo (case A: real branch, commit-and-push preserved) ─
 
 describe('compileWorktreeGitPlan — checkout-pr, same-repo PR', () => {
   it('fetches the head branch into a local branch of the same name with upstream tracking', () => {
@@ -80,18 +64,11 @@ describe('compileWorktreeGitPlan — checkout-pr, same-repo PR', () => {
     });
   });
 
-  it('omits baseRef (fetchBranch materializes the branch)', () => {
-    const plan = compileWorktreeGitPlan(prBranch(), context);
-    expect(plan.baseRef).toBeUndefined();
-  });
-
   it('does not publish when the config sets pushBranch without a taskBranch', () => {
     const plan = compileWorktreeGitPlan(prBranch({ pushBranch: true }), context);
     expect(plan.publish).toBeUndefined();
   });
 });
-
-// ─── checkout-pr, fork (case B: review-first, namespaced) ────────────────────
 
 describe('compileWorktreeGitPlan — checkout-pr, fork PR', () => {
   const fork = () =>
@@ -104,6 +81,7 @@ describe('compileWorktreeGitPlan — checkout-pr, fork PR', () => {
     const plan = compileWorktreeGitPlan(fork(), context);
     expect(plan).toEqual({
       branch: 'pr/42/feat/my-pr',
+      untrusted: true,
       gitSetup: {
         fetchBranch: { remote: 'origin', sourceRef: 'refs/pull/42/head' },
         upstream: { remote: 'origin', mergeRef: 'refs/pull/42/head' },
@@ -112,14 +90,7 @@ describe('compileWorktreeGitPlan — checkout-pr, fork PR', () => {
       },
     });
   });
-
-  it('does not publish a fork checkout without a task branch', () => {
-    const plan = compileWorktreeGitPlan(fork(), context);
-    expect(plan.publish).toBeUndefined();
-  });
 });
-
-// ─── pr-new-branch (case C: uniform, no fork special-casing) ─────────────────
 
 describe('compileWorktreeGitPlan — pr-new-branch', () => {
   it('fetches refs/pull/<N>/head into the task branch with no gitSetup upstream (same-repo)', () => {
@@ -130,6 +101,7 @@ describe('compileWorktreeGitPlan — pr-new-branch', () => {
     expect(plan).toEqual({
       branch: 'task/42',
       publish: { remote: 'fork' },
+      untrusted: false,
       gitSetup: {
         fetchBranch: { remote: 'origin', sourceRef: 'refs/pull/42/head' },
         breadcrumb: { prUrl: 'https://github.com/org/repo/pull/42' },
@@ -152,7 +124,7 @@ describe('compileWorktreeGitPlan — pr-new-branch', () => {
       }),
       context
     );
-    expect(fork).toEqual(samerepo);
+    expect(fork).toEqual({ ...samerepo, untrusted: true });
   });
 
   it('publishes only when pushBranch is true and a task branch exists', () => {
@@ -166,17 +138,7 @@ describe('compileWorktreeGitPlan — pr-new-branch', () => {
   });
 });
 
-// ─── prUrl: canonical when present, derived on read for old configs ──────────
-
 describe('compileWorktreeGitPlan — prUrl and breadcrumb', () => {
-  it('uses the stored prUrl verbatim as the breadcrumb payload', () => {
-    const plan = compileWorktreeGitPlan(
-      prBranch({ prUrl: 'https://github.com/org/repo/pull/42' }),
-      context
-    );
-    expect(plan.gitSetup?.breadcrumb).toEqual({ prUrl: 'https://github.com/org/repo/pull/42' });
-  });
-
   it('derives the PR URL from headRepositoryUrl for old same-repo configs without prUrl', () => {
     const plan = compileWorktreeGitPlan(prBranch({ prUrl: undefined }), context);
     expect(plan.gitSetup?.breadcrumb).toEqual({ prUrl: 'https://github.com/org/repo/pull/42' });
@@ -212,8 +174,6 @@ describe('compileWorktreeGitPlan — prUrl and breadcrumb', () => {
     expect(plan.gitSetup?.breadcrumb).toBeUndefined();
   });
 });
-
-// ─── Remote threading ────────────────────────────────────────────────────────
 
 describe('compileWorktreeGitPlan — remote name', () => {
   it('threads the provided base remote into fetchBranch and upstream', () => {
@@ -283,6 +243,7 @@ describe('compileWorktreeGitPlan — GitLab merge requests', () => {
       )
     ).toEqual({
       branch: 'mr/42/feat/my-pr',
+      untrusted: true,
       gitSetup: {
         fetchBranch: { remote: 'origin', sourceRef: 'refs/merge-requests/42/head' },
         upstream: { remote: 'origin', mergeRef: 'refs/merge-requests/42/head' },
@@ -298,6 +259,7 @@ describe('compileWorktreeGitPlan — GitLab merge requests', () => {
     ).toEqual({
       branch: 'task/42',
       publish: { remote: 'fork' },
+      untrusted: isFork,
       gitSetup: {
         fetchBranch: { remote: 'origin', sourceRef: 'refs/merge-requests/42/head' },
         breadcrumb: { prUrl: 'https://gitlab.com/group/nested/repo/-/merge_requests/42' },
